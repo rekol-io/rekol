@@ -5,6 +5,249 @@ All notable changes to this project are documented here. Format follows
 follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+### Fixed
+- **The check that was meant to catch an unreported refusal could not see a
+  write that takes an argument (Codex, 2026-12-07).** The AST scan behind
+  "every guarded write in a CLI reports its refusal" only counted calls with no
+  arguments at all — a restriction that existed to avoid mistaking
+  `some_dict.update(other)` for the indexer's `update()`, but which also
+  excluded `delete_file(path)`, `upsert_file(path, …)`,
+  `replace_chunks_for_file(…)` and `replace_file_and_chunks(…)`: the normal form
+  of every path-taking guarded write.
+  It was missing nothing *today* — all six guarded writes reachable from a
+  `cli_*.py` are a bare `idx.update()` or `idx.rebuild()`, and all six were
+  correctly reported — so this is a latent hole rather than a live bug. But the
+  enumeration was one `store.delete_file(p)` away from passing while blind to
+  it, which is the failure mode it was rebuilt to prevent in the first place.
+  The exclusion now applies only to the three names that genuinely take no
+  parameters, derived from the real signatures in `store.py` and `indexer.py`
+  (a variadic `*args`/`**kwargs` counts as accepting arguments) so that a
+  signature change breaks the derivation loudly instead of silently widening
+  what the scan drops. Eleven tests mutate the scanner in both directions: an
+  unguarded write with positional args and with keyword args must be seen, a
+  guarded one must still read as covered, a `set.update(other)` must still be
+  ignored, and three routes it cannot follow must fail CLOSED rather than read
+  as covered — a write reached through a variable, through a literal
+  `getattr`, or from inside a nested `def` defined in the `with` block but run
+  after it exits.
+  **What this check does and does not promise**, now stated where it is
+  implemented rather than implied: it is a bounded lexical convention, not a
+  call-graph. It verifies that every *direct* call it can see sits inside a
+  reporting construct. It does not prove a refusal is reported — a `with` that
+  swallows the error, a helper outside the scanned glob, or a write reached by
+  a route it cannot follow are all outside its reach, and the last of those is
+  reported as uncovered rather than passed.
+- **A test named for the insertion path was exercising the deletion path.** Its
+  fixture wrote a memory file with no frontmatter, so `index update` failed
+  validation before any store write and — the file never having been indexed —
+  skipped it without touching the store, leaving the refusal to come from the
+  deletion loop removing a seeded row. It therefore duplicated the delete-path
+  test below it while claiming to cover insertion, and the exit code could not
+  tell them apart. The file now carries valid frontmatter and the test records
+  which guarded method was attempted, asserting the refusal arrives from
+  `replace_file_and_chunks` and not from a delete. Confirmed by reverting the
+  frontmatter: the recorded attempt becomes `['delete']`.
+  Also corrected: two comments claimed these probes would otherwise write into
+  the developer's real `~/.cache`. They would not — conftest's autouse
+  `_isolate_index_cache` redirects the cache and archive for every test in the
+  suite — so the pinning is defence in depth, and the escape it describes is one
+  only a hand-run shell probe can make.
+- **A first `rekol review` stamped a dimension it had never measured, and locked
+  the correct model out (Codex, 2026-11-23).** Making every `IndexStore`
+  construction declare its model (#217) left exactly one that declared a model
+  and **no `dim`** — and `dim` defaults to **384**. So on a machine with no index
+  yet, `review --list` or the hook's `--nudge` created one and branded it with
+  the configured model's name at 384. Configure a 768-dim model and every later
+  *correct* read and write then refused against a width this reader had invented,
+  with the refusal advising "set `embedding_model` back to …" — naming the value
+  already in the config, so the user could not act on it. Only a rebuild
+  recovered it.
+  `--nudge` runs from the SessionEnd hook and must not load an embedder, so this
+  path can never know the real width; not claiming one is the only honest option.
+  It now returns before opening anything when no index exists (no index means
+  nothing indexed, so nothing overdue — the same answer, without creating a
+  file), and passes **no model** when one does, because a reader that only reads
+  timestamps must not claim provenance. The construction enumeration now fails
+  on a model declared without a dimension — for the constructions it can see,
+  which are the direct `IndexStore(...)` calls in `src/rekol`, so a construction
+  built somewhere else or through an alias is outside it — and `cli_review` is
+  its single exemption, with the reason recorded and two tests holding the
+  reason true.
+  **Found by Codex reviewing the frozen head independently**, not told what an
+  earlier review panel had found — which is also why the two items below count
+  as corroborated rather than merely reported: it reproduced both on its own.
+  Its probes are ported here rather than paraphrased; the atomicity one denies
+  the stamp at the SQLite authorizer boundary, which is stricter than denying it
+  in Python, and its `index update` case reaches the guard through a *deletion*
+  where the other reaches it through a write.
+- **The identity stamp broke the write's own transaction — a regression this PR
+  introduced (review, 2026-11-23).** `stamp_identity_no_commit` has to create the
+  `metadata` table itself now that reads no longer create it, and it did so with
+  `executescript`. Python's `sqlite3` **issues an implicit COMMIT before
+  `executescript` runs**, so a call made from inside `replace_file_and_chunks`'
+  `with self.conn:` block ended the write's transaction half way through.
+  Measured: a `with conn:` block that inserts, calls `executescript`, then
+  raises leaves the insert **committed**, against a clean rollback without it.
+  Two consequences, the second serious: every write paid an extra fsync, and a
+  crash in the window left `metadata` present but **empty** on an index whose
+  `user_version` was still 0 — precisely the shape `needs_schema_migration()`
+  reads as "already migrated, trust it". The fix this PR exists to make had
+  reopened a path back to the laundering it prevents. It is now a single
+  `execute`, which stays inside the caller's transaction, and a test interrupts
+  a write part way and asserts that nothing survives — not the row, not the
+  chunks, and not the table whose mere existence makes an index look migrated.
+- **`rekol index update` still refused with a traceback (review, 2026-11-23).**
+  The command the background auto-reindex hook runs was the one writer left
+  uncovered. Its pre-flight `check_model_identity` is **silent** when the index
+  records no model at all — which is what `capture` produced before #216, since
+  it passed no model — so the guard fires later, at the write, on exactly the
+  2026-08-18 case: a test embedder over a populated real index. `idx.update()`
+  (and `idx.rebuild()`, reachable the same way through a race against the
+  pre-check) now run inside `index_refusals_reported`, so the refusal is
+  `error: …` and exit 1 rather than twenty lines of stack.
+- **The enumeration that was supposed to prevent exactly that had been written
+  by hand.** It iterated a hardcoded dict of three filenames and matched the
+  reporter by scanning an eight-line window above the call — a proximity guess
+  rather than a scope — so `cli_index.py` was simply absent and the gap above
+  stayed green. It now parses each CLI module's real syntax tree, finds every
+  call to a guarded write, and requires each one to be lexically inside either
+  the reporter or a `try` that names `RealIndexClobberError`; both mechanisms
+  count because `search`'s auto-rebuild must not be made to exit through a
+  helper built for writer commands. Two further checks keep it from going
+  blind: the guarded-write names are derived from the methods that really call
+  `_assert_write_allowed()`, and the scan must still find the known writer
+  modules and still find the reporter in use. It found an uncovered call site in
+  `cli_common.py` the moment it was written.
+- **The "legacy" test fixture was at the current schema version.** Building
+  through the store means `init_schema` takes its fresh branch, which stamps
+  `user_version = CURATED_SCHEMA_VERSION` and writes a `schema_version` row — so
+  tests describing a `user_version == 0` index were running against version 5.
+  The fixture takes `user_version` and `keep_schema_version` controls, which
+  makes two shapes reachable for the first time: a genuine pre-versioning index,
+  and the **laundered** one a pre-fix release left behind. That second shape is
+  now filed as **#269** and pinned by a test that asserts the limitation rather
+  than a cure: every release since 2026-06-04 created `metadata` on every open
+  without touching `user_version`, so an index one of them opened is reported as
+  migrated and its unknown provenance trusted. This PR closes the door; it does
+  not detect those already inside, and the release notes say so.
+- **A refused write arrived as a Python traceback (QA, 2026-11-11).** `rekol capture` refused
+  correctly on a model switch and then died with about twenty lines of stack, pushing the two
+  remedies below it. The refusal is new — before #216 these commands could not refuse at all — so
+  no command had a handler for it, and the release notes advertise the behaviour, which makes the
+  message part of the feature. Every writer that reaches a guarded write now reports it as
+  `error: …` and exits 1 with no traceback, through **one** shared reporter rather than seven
+  `try`/`except` blocks, so the next writer added cannot forget it. A test asserts each of them
+  uses it, and that the write happens inside it.
+  **`capture` also says what survived.** It writes the memory file before indexing, so a refusal
+  there means "not indexed", not "not saved" — and without saying so, a user reads a refusal and
+  assumes their note is gone. The message now names the path it was written to and that it becomes
+  searchable after either remedy.
+  Measured rather than assumed about the other two: `bootstrap` and `propose` construct a store and
+  read through it (recall, dedupe) without reaching a guarded write, so a handler there would
+  describe a path that does not exist; `index update` keeps its own pre-flight identity check,
+  which predates this.
+- **A read erased the evidence that a legacy index needs rebuilding (QA, 2026-11-11).** Every read
+  path calls `init_schema()` on open so a missing database does not crash the CLI, and
+  `init_schema` created the `metadata` table unconditionally. The **absence** of that table is the
+  last backstop in `needs_schema_migration`: an index carrying `user_version == 0` and the
+  timestamp columns is identified as unknown-provenance by exactly that fact. So a single
+  `rekol search` was enough to make a pre-stamping index look migrated and be "blindly trusted" —
+  the outcome that function's own comment says it exists to prevent. The table is no longer created
+  on an existing index that lacks it; reads do not need it (`get_metadata` returns None by design
+  when it is absent), and a writer that claims provenance creates it itself, as the sessions store
+  already did. Measured: a real-model read now adds no table, leaves the file byte-identical and
+  keeps `needs_schema_migration()` true, while an adopting write still creates the table, stamps,
+  and preserves the user's rows.
+  **My own claim about this was wrong, and the fixture is why.** I reported the read path as
+  byte-identical; it was, for a fixture that deleted the identity ROWS but kept the table. A genuine
+  legacy index has no `metadata` table at all, which is the shape QA measured. The fixture now
+  produces both shapes and the test pins the real one.
+- **The model-switch refusal spells both ways out (product, 2026-11-11).** Refusing a write whose
+  model disagrees with the index's stamp is reachable by a **supported** action — editing
+  `embedding_model` — so ordinary users will read this message. It named the stored and configured
+  models but said only "restore the previous embedding_model", leaving the reader to scroll back up
+  the paragraph for the value. It now prints the two remedies explicitly: `rekol index rebuild` to
+  re-embed with the configured model, or the exact `set embedding_model back to '<model>' in
+  rekol.config.yaml` to keep the index. Measured end to end that the first remedy is not a dead
+  end: a rebuild with one real model over an index stamped with a different real model succeeds and
+  re-stamps, through the real `Indexer.rebuild()` and its swap guard.
+- **The panel found three more defects in the guard work, two of them regressions the fix itself
+  would have introduced (#266, review).**
+  **The cached verdict was unsound under WAL.** Per-write guarding was memoised on the index file's
+  `(st_dev, st_ino, st_size, st_mtime_ns)`, and the connection runs in `journal_mode=WAL` — so a
+  committed write lives in `-wal` and leaves the main file's size and mtime untouched. A reviewer
+  reproduced the consequence: one connection stamps a real identity, the main-file key does not
+  change, and the cached "allowed" answer then lets a test embedder write into a now-real index.
+  Keying on `-wal` as well would have patched that one path; the cache is **gone** instead, which
+  removes the class. Measured rather than assumed: the guard returns before any I/O for a known
+  real model, so only a test or unnamed writer touches the database, and the suite's runtime is
+  unchanged within noise.
+  **A write under a switched model re-stamped instead of refusing.** Making every writer declare
+  its model means the stamp is kept current on every write, so a user who changed
+  `embedding_model` and ran `capture` would have had the old identity quietly overwritten — and
+  their mixed-model index would then pass every later check. Before this release those writers
+  stamped nothing, so the evidence survived and the next `search` failed loudly. The write now
+  refuses when the model disagrees with the stamp, which is where the four commands that do not
+  call the identity check themselves can be stopped.
+  **The flag that meant "this store built this index" let writes through.** It was set even when
+  the content check had just said the index was populated, so on a pre-`files` schema the stamp was
+  correctly withheld and the write was then allowed anyway — the takeover arriving one line later.
+  Once the cache went, nothing read the flag at all, so it is deleted rather than corrected.
+  Also from the panel: the enumeration test accepted `embedding_model=None`, accepted the word in a
+  comment, missed an aliased import, and had a floor loose enough for four constructions to vanish.
+  It now requires a non-`None` value, strips comments, follows aliases, and pins the exact count.
+- **The refusal named the wrong culprit when the writer had no model (#266, review).** Refusing a
+  model-less writer is new, and the error still formatted its subject as `str(incoming_model)` — so
+  it read `would rebuild with: 'None' (a TEST embedder)`, two false statements in one line, the
+  first of which sends the reader hunting for a model named "None". It now says the index would be
+  written by "a writer that did not name its embedding model", under a headline about unknown
+  provenance rather than test-built data. Worth recording that correcting the message alone changed
+  nothing: the caller passed `str(incoming_model)`, so the exception never saw `None`, and only
+  running it showed that.
+- **Four commands could overwrite a real index with test-built data, because the guard was asked
+  in only one place (#216).** `capture`, `confirm`, `invalidate` and `flag-suspect` — and, found by
+  enumerating rather than trusting the issue, `bootstrap` and `propose` — construct the store with
+  **no embedding model** and write through the incremental path, which never consulted the refusal
+  that `index rebuild` has had since #185. With a `test-hashing` home and an inherited
+  `REKOL_INDEX_DIR`, any of them replaced a stamped real index's chunks and exited 0, leaving the
+  real model still named in `metadata`, so the user's own `search` then returned nothing with no
+  error. The existing guard is now asked at **every** write — the files row, the chunks, the
+  combined write, the delete, and the schema reset — each proven to refuse on its own, because
+  covering four of five would leave the same bug behind one door. A write by a known real model
+  returns before any filesystem or database access, so the ordinary path pays one string
+  comparison; and `None` no longer slips through, since a writer that cannot name its own embedder
+  is treated as unknown rather than safe (that was the bypass itself: the four commands bypassed
+  the guard precisely by passing no model).
+- **An unstamped index was reachable through ordinary use, and a leaked run then took ownership of
+  it (#217).** The model-less constructions above produced populated indexes carrying no identity
+  row; on those, the identity check has nothing to disagree with, so a leaked `index update`
+  stamped them `test-hashing` and a later `rebuild` was waved through as "already test-built".
+  **All fourteen** `IndexStore(...)` constructions now declare their model, with a test that
+  enumerates them and **no allowlist** — the three that look like readers (`review`, `search`,
+  doctor's recall probe) all call `init_schema()` so a missing DB does not crash the CLI, which
+  means they create and initialise the file, so "it cannot write" would have been a false reason.
+  Stamping goes through the same judgement as a write: `init_schema` refuses to brand an index that
+  holds chunks but records no identity, so a leaked test-embedder read cannot claim a legacy index.
+  Adoption belongs to a real-model **write**, which a read cannot impersonate.
+- **"Cannot tell" was read as "nothing to lose" one layer further in (#218).** The content probe
+  `continue`d on any error as "this schema generation has no such table" and then returned
+  `False` — so a database that opens, lists its schema, and fails on both content tables
+  (partial corruption: the header intact, the pages damaged) reported **empty**, i.e. safe to
+  replace. Absent and unreadable are now distinguished by asking `sqlite_master` which objects
+  exist, so a failed read of an object that **is** there answers "unknown" and is refused, while a
+  genuinely older schema still passes. Keying this on the exception instead — my first attempt —
+  refused healthy empty indexes and failed fourteen tests, which is the cry-wolf failure this
+  probe's own comment was written about.
+- **The clobber override accepted unlisted spellings as consent (#219).** It tested
+  `not in ("", "0", "false", "no")`, so `False`, `FALSE`, `off`, `Off`, `No` and `disabled` all
+  **switched the guard off** — a user typing `off` got the opposite of what they asked for. It is
+  an allowlist now (`1`, `true`, `yes`, `on`, case-folded and stripped); anything unrecognised
+  leaves the guard on, which is the only direction a safety override may fail in.
+  The per-store memo that keeps this affordable is keyed on the index file's
+  `(st_dev, st_ino, st_size, st_mtime_ns)`, not its path or inode: `rebuild` swaps a new file in
+  with `os.replace`, and an in-place overwrite keeps the inode, so both shapes are covered and
+  tested. Accepted limit, stated in the code: an in-place overwrite that leaves size **and**
+  mtime unchanged within one process is invisible to that key.
 
 ## [0.7.0] - 2026-11-08
 ### Added

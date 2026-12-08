@@ -24,8 +24,33 @@ def _overdue(cfg: Config) -> list[dict]:
 
     Raises :class:`CuratedSchemaOutdatedError` when the index predates the
     timestamp columns — the caller decides whether to instruct or soft-fail.
+
+    THIS PATH CREATES NOTHING AND STAMPS NOTHING (Codex P2-2, product's ruling
+    2026-11-23). #266 made every `IndexStore` construction declare its model, and
+    this was the one construction with no `dim` — so a first-run `review --list`
+    or `--nudge` stamped the configured model against `IndexStore`'s **default
+    384**, a width nothing here had established. With a 768-dim model configured,
+    every later correct read and write then refused on an identity this reader
+    invented, and the refusal's "set embedding_model back to …" remedy names the
+    value already in the config, so the user cannot act on it. `--nudge` runs
+    from the SessionEnd hook and must not load an embedder, so this path can
+    never know the real width — which makes not claiming one the only honest
+    option.
     """
-    store = IndexStore(db_path=cfg.index_db_path, use_sqlite_vec=False)
+    if not cfg.index_db_path.exists():
+        # No index means nothing is indexed, so nothing can be overdue — the same
+        # answer the old code reached by creating an empty index first. Returning
+        # before the open is what keeps a hook-driven reader from creating a file.
+        return []
+    store = IndexStore(
+        db_path=cfg.index_db_path,
+        use_sqlite_vec=False,
+        # A READER DECLARES NO PROVENANCE. This reads timestamps, never writes,
+        # and has no embedder — so it must not stamp an identity. The write guard
+        # is unaffected: it is asserted at the write entry points, which this
+        # path does not reach.
+        embedding_model=None,
+    )
     store.init_schema()
     try:
         if store.needs_schema_migration():
