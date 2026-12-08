@@ -20,11 +20,23 @@ follow [Semantic Versioning](https://semver.org/).
   enumeration was one `store.delete_file(p)` away from passing while blind to
   it, which is the failure mode it was rebuilt to prevent in the first place.
   The exclusion now applies only to the three names that genuinely take no
-  parameters, asserted against the real signatures in `store.py` and
-  `indexer.py` so it cannot drift, and seven tests mutate the scanner both ways:
-  an unguarded write with positional args and with keyword args must be seen, a
-  guarded one must still read as covered, and a `set.update(other)` must still
-  be ignored.
+  parameters, derived from the real signatures in `store.py` and `indexer.py`
+  (a variadic `*args`/`**kwargs` counts as accepting arguments) so that a
+  signature change breaks the derivation loudly instead of silently widening
+  what the scan drops. Eleven tests mutate the scanner in both directions: an
+  unguarded write with positional args and with keyword args must be seen, a
+  guarded one must still read as covered, a `set.update(other)` must still be
+  ignored, and three routes it cannot follow must fail CLOSED rather than read
+  as covered — a write reached through a variable, through a literal
+  `getattr`, or from inside a nested `def` defined in the `with` block but run
+  after it exits.
+  **What this check does and does not promise**, now stated where it is
+  implemented rather than implied: it is a bounded lexical convention, not a
+  call-graph. It verifies that every *direct* call it can see sits inside a
+  reporting construct. It does not prove a refusal is reported — a `with` that
+  swallows the error, a helper outside the scanned glob, or a write reached by
+  a route it cannot follow are all outside its reach, and the last of those is
+  reported as uncovered rather than passed.
 - **A test named for the insertion path was exercising the deletion path.** Its
   fixture wrote a memory file with no frontmatter, so `index update` failed
   validation before any store write and — the file never having been indexed —
@@ -56,9 +68,11 @@ follow [Semantic Versioning](https://semver.org/).
   nothing indexed, so nothing overdue — the same answer, without creating a
   file), and passes **no model** when one does, because a reader that only reads
   timestamps must not claim provenance. The construction enumeration now fails
-  on a model declared without a dimension, so the next one cannot repeat it, and
-  `cli_review` is its single exemption with the reason recorded and two tests
-  holding the reason true.
+  on a model declared without a dimension — for the constructions it can see,
+  which are the direct `IndexStore(...)` calls in `src/rekol`, so a construction
+  built somewhere else or through an alias is outside it — and `cli_review` is
+  its single exemption, with the reason recorded and two tests holding the
+  reason true.
   **Found by Codex reviewing the frozen head independently**, not told what an
   earlier review panel had found — which is also why the two items below count
   as corroborated rather than merely reported: it reproduced both on its own.

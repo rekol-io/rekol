@@ -81,10 +81,18 @@ def test_the_helper_can_add_a_line_without_losing_the_remedy() -> None:
 # reporter by scanning an 8-line window above the call, which is a proximity
 # guess rather than a scope.
 #
-# So: walk the real syntax tree of every CLI module, find every call to a
+# So: walk the real syntax tree of every CLI module, find every DIRECT call to a
 # guarded write, and require each one to be lexically INSIDE a
-# `with index_refusals_reported(...)`. Adding a writer module now cannot pass
-# without reporting, which is what the helper's docstring already promised.
+# `with index_refusals_reported(...)` or a `try` that names the refusal.
+#
+# STATE THE SCOPE HONESTLY (product's ruling, 2026-12-07). This catches a new
+# writer module added in the ordinary way — a direct `store.delete_file(path)`
+# or `idx.update()` in a `cli_*.py` with no handling around it. It does not and
+# cannot catch every way a refusal could reach a user as a traceback: a write
+# reached through a variable or a non-literal `getattr`, a helper in a module
+# this glob does not read, a `with` block that swallows the error. Those either
+# fail closed (reported as uncovered, see `_WriteCallScan`) or are invisible,
+# and an invisible one is not a passing grade — it is an untested path.
 
 REPORTER = "index_refusals_reported"
 
@@ -140,8 +148,17 @@ def _handler_names(handler: ast.ExceptHandler) -> set[str]:
 class _WriteCallScan(ast.NodeVisitor):
     """Collect `(method, lineno, how_it_is_covered)` for guarded writes.
 
-    Two mechanisms count, because the requirement is that the USER never sees a
-    traceback, not that one particular helper is used:
+    EXACTLY WHAT THIS ENFORCES, and nothing more (product's ruling,
+    2026-12-07). This is a **bounded lexical convention**, not a call-graph. It
+    decides coverage from the syntax immediately around a reference, so it can
+    be read off the page and cannot quietly disagree with itself. It does NOT
+    prove that a refusal is reported — only that each reference it can see sits
+    inside one of the two constructs below. A CLI can still mishandle a refusal
+    in ways this never examines: a `with` block that swallows the exception, a
+    helper in another module, a write performed by something that is not a
+    direct method call.
+
+    What counts as covered:
 
     * ``reporter`` — lexically inside ``with index_refusals_reported(...)``.
     * ``except``   — lexically inside a ``try`` whose handlers name
@@ -149,12 +166,56 @@ class _WriteCallScan(ast.NodeVisitor):
       close the store and sits among sibling handlers for `IndexBusyError` and
       `OSError`, and a SEARCH must not be made to exit through a helper designed
       for writer commands.
+
+    Where it FAILS CLOSED rather than guessing:
+
+    * an attribute load of a guarded name that is **not** in call position
+      (``remove = store.delete_file``) — the call happens somewhere this scan
+      does not follow, so it is reported as uncovered;
+    * ``getattr(store, "delete_file")`` with a literal name, for the same
+      reason. A non-literal (``getattr(store, name)``) is invisible and this
+      scan makes no claim about it;
+    * a reference inside a **nested** ``def``, ``async def`` or ``lambda``,
+      which starts from zero coverage however deep the enclosing ``with`` was:
+      a deferred body does not run inside the context manager that lexically
+      surrounds its definition.
     """
 
     def __init__(self) -> None:
         self.reporter_depth = 0
         self.handler_depth = 0
         self.sites: list[tuple[str, int, str]] = []
+
+    def _how(self) -> str:
+        if self.reporter_depth > 0:
+            return "reporter"
+        if self.handler_depth > 0:
+            return "except"
+        return ""
+
+    def _enter_deferred_body(self, node: ast.AST) -> None:
+        """A nested function/lambda body inherits NO coverage from its site."""
+        saved_reporter, saved_handler = self.reporter_depth, self.handler_depth
+        self.reporter_depth = 0
+        self.handler_depth = 0
+        self.generic_visit(node)
+        self.reporter_depth, self.handler_depth = saved_reporter, saved_handler
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._enter_deferred_body(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._enter_deferred_body(node)
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        self._enter_deferred_body(node)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        # Reached only for attribute loads NOT in call position: `visit_Call`
+        # consumes its own `func` and never hands it back here.
+        if node.attr in GUARDED_WRITES:
+            self.sites.append((node.attr, node.lineno, ""))
+        self.generic_visit(node)
 
     def _is_reporter(self, item: ast.withitem) -> bool:
         call = item.context_expr
@@ -186,22 +247,33 @@ class _WriteCallScan(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call) -> None:
         func = node.func
+        consumed_func = False
         # An argument disqualifies a call ONLY for the zero-parameter names, where
         # a builtin collides (`some_dict.update(other)`). `store.delete_file(path)`
         # and the other path-taking writes must be seen — see `_ZERO_ARG_WRITES`.
-        if (
-            isinstance(func, ast.Attribute)
-            and func.attr in GUARDED_WRITES
-            and not (func.attr in _ZERO_ARG_WRITES and (node.args or node.keywords))
+        if isinstance(func, ast.Attribute) and func.attr in GUARDED_WRITES:
+            if not (func.attr in _ZERO_ARG_WRITES and (node.args or node.keywords)):
+                self.sites.append((func.attr, node.lineno, self._how()))
+            # Either way this attribute was examined AS A CALL; do not let
+            # `visit_Attribute` see it again and report it as an indirect load.
+            consumed_func = True
+        elif (
+            isinstance(func, ast.Name)
+            and func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value in GUARDED_WRITES
         ):
-            if self.reporter_depth > 0:
-                how = "reporter"
-            elif self.handler_depth > 0:
-                how = "except"
-            else:
-                how = ""
-            self.sites.append((func.attr, node.lineno, how))
-        self.generic_visit(node)
+            # `getattr(store, "delete_file")` — a real reference the lexical rule
+            # cannot follow, so it is uncovered by definition.
+            self.sites.append((str(node.args[1].value), node.lineno, ""))
+
+        if consumed_func and isinstance(func, ast.Attribute):
+            self.visit(func.value)  # `build_store().delete_file(p)` still gets scanned
+        elif func is not None:
+            self.visit(func)
+        for child in [*node.args, *node.keywords]:
+            self.visit(child)
 
 
 def _write_sites() -> dict[str, list[tuple[str, int, str]]]:
@@ -250,13 +322,16 @@ def test_the_zero_argument_writes_really_take_no_arguments() -> None:
             if not isinstance(node, ast.FunctionDef) or node.name not in GUARDED_WRITES:
                 continue
             spec = node.args
-            parameters = [
-                *spec.posonlyargs,
-                *spec.args,
-                *spec.kwonlyargs,
+            named = [
+                arg.arg
+                for arg in (*spec.posonlyargs, *spec.args, *spec.kwonlyargs)
+                if arg.arg != "self"
             ]
-            named = [arg.arg for arg in parameters if arg.arg != "self"]
-            (zero if not named else takes_arguments).add(node.name)
+            # `*args`/`**kwargs` ACCEPT arguments even with no named parameter,
+            # so a method that grew one must not read as zero-arity: the scanner
+            # would then start dropping real calls to it (Codex, 2026-12-07).
+            variadic = spec.vararg is not None or spec.kwarg is not None
+            (zero if not named and not variadic else takes_arguments).add(node.name)
 
     assert zero | takes_arguments == set(GUARDED_WRITES), (
         "could not find every guarded write in the source, so this comparison is "
@@ -308,6 +383,40 @@ def test_the_scanner_still_recognises_coverage_on_an_argument_taking_write() -> 
     assert [how for _, _, how in scan.sites] == ["reporter"], scan.sites
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def command(store, path):\n    remove = store.delete_file\n    remove(path)\n",
+        'def command(store, path):\n    getattr(store, "delete_file")(path)\n',
+        (
+            "def command(store, path):\n"
+            f"    with {REPORTER}():\n"
+            "        def remove():\n"
+            "            store.delete_file(path)\n"
+            "    remove()\n"
+        ),
+    ],
+    ids=["aliased-attribute", "getattr-literal", "deferred-nested-def"],
+)
+def test_an_indirect_or_deferred_write_is_never_reported_as_covered(source: str) -> None:
+    """Codex's round-3 probes: the lexical rule must fail CLOSED, not silently.
+
+    Each of these reaches a guarded write by a route the convention cannot
+    follow. The aliased attribute and the literal `getattr` are calls this scan
+    never sees in call position; the nested `def` is defined inside the reporter
+    but RUNS AFTER the `with` block has exited, so the coverage its position
+    suggests is not real. Reporting any of them as covered would be worse than
+    not seeing them, because the enumeration's whole claim is about the ones it
+    does see.
+    """
+    scan = _WriteCallScan()
+    scan.visit(ast.parse(source))
+    assert scan.sites, "the scanner saw no reference at all, so it cannot fail closed"
+    assert any(not how for _, _, how in scan.sites), (
+        f"an indirect or deferred write was reported as covered: {scan.sites}"
+    )
+
+
 def test_the_scanner_ignores_a_builtin_update_that_takes_arguments() -> None:
     """`seen.update(other)` is a set, not the indexer — the one real collision.
 
@@ -318,6 +427,31 @@ def test_the_scanner_ignores_a_builtin_update_that_takes_arguments() -> None:
     scan = _WriteCallScan()
     scan.visit(ast.parse("def command(seen, other):\n    seen.update(other)\n"))
     assert not scan.sites, f"a set/dict update was mistaken for an indexer write: {scan.sites}"
+
+
+def test_a_variadic_signature_is_not_mistaken_for_a_zero_argument_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex's round-3 arity probe, ported against a COPY of the real source.
+
+    `_ZERO_ARG_WRITES` is what lets the scanner drop `seen.update(other)`. If
+    `Indexer.update` ever grew `*options`, calls passing one would be real and
+    would start being dropped — so a variadic signature must break the derivation
+    loudly rather than read as zero-arity.
+    """
+    import test_cli_refusals as checks
+
+    real = _source_dir()
+    for name in ("store.py", "indexer.py"):
+        text = (real / name).read_text(encoding="utf-8")
+        if name == "indexer.py":
+            assert "def update(self)" in text, "the probe's anchor moved; update this test"
+            text = text.replace("def update(self)", "def update(self, *options)")
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    monkeypatch.setattr(checks, "_source_dir", lambda: tmp_path)
+
+    with pytest.raises(AssertionError, match="zero-parameter"):
+        checks.test_the_zero_argument_writes_really_take_no_arguments()
 
 
 def test_the_writer_set_is_derived_and_still_finds_the_known_writers() -> None:
