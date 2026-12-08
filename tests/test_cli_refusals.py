@@ -102,6 +102,22 @@ GUARDED_WRITES = frozenset(
     }
 )
 
+# The subset that takes NO parameters in the real source, measured below by
+# `test_the_zero_argument_writes_really_take_no_arguments`.
+#
+# WHY THIS SET EXISTS (Codex re-review, 2026-12-07): the scanner used to require
+# that a call have no arguments at all, which quietly excluded
+# `delete_file(path)`, `upsert_file(path, ...)`, `replace_chunks_for_file(...)`
+# and `replace_file_and_chunks(...)` — i.e. every guarded write that takes a
+# path, which is the normal form of all four. It happened to miss nothing,
+# because today every guarded write reached from a `cli_*.py` is a bare
+# `idx.update()` / `idx.rebuild()`; the enumeration was one `store.delete_file(p)`
+# away from passing while blind to it. The restriction only ever existed to
+# avoid `some_dict.update(other)`, so it now applies to just the names where a
+# builtin collides: an argument to one of THESE means it is not our method,
+# while an argument to any other guarded write is expected.
+_ZERO_ARG_WRITES = frozenset({"update", "rebuild", "reset_schema"})
+
 
 def _source_dir() -> Path:
     return Path(__file__).resolve().parent.parent / "src" / "rekol"
@@ -170,13 +186,13 @@ class _WriteCallScan(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call) -> None:
         func = node.func
-        # Only no-argument attribute calls: `idx.update()` and `store.reset_schema()`
-        # look like this, while `some_dict.update(other)` and `warn(...)` do not.
+        # An argument disqualifies a call ONLY for the zero-parameter names, where
+        # a builtin collides (`some_dict.update(other)`). `store.delete_file(path)`
+        # and the other path-taking writes must be seen — see `_ZERO_ARG_WRITES`.
         if (
             isinstance(func, ast.Attribute)
             and func.attr in GUARDED_WRITES
-            and not node.args
-            and not node.keywords
+            and not (func.attr in _ZERO_ARG_WRITES and (node.args or node.keywords))
         ):
             if self.reporter_depth > 0:
                 how = "reporter"
@@ -216,6 +232,92 @@ def test_the_guarded_write_names_are_the_real_ones() -> None:
     assert guarded <= GUARDED_WRITES, (
         f"store.py guards write methods this test does not know about: {sorted(guarded - GUARDED_WRITES)}"
     )
+
+
+def test_the_zero_argument_writes_really_take_no_arguments() -> None:
+    """`_ZERO_ARG_WRITES` is measured against the source, never assumed.
+
+    The scanner drops an argument-bearing call only for these names. If one of
+    them gained a parameter — or a path-taking write lost its parameters — the
+    exclusion would start hiding real calls, which is exactly the blindness this
+    replaced. So derive the real arity from the source and compare.
+    """
+    zero: set[str] = set()
+    takes_arguments: set[str] = set()
+    for module in ("store.py", "indexer.py"):
+        tree = ast.parse((_source_dir() / module).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.FunctionDef) or node.name not in GUARDED_WRITES:
+                continue
+            spec = node.args
+            parameters = [
+                *spec.posonlyargs,
+                *spec.args,
+                *spec.kwonlyargs,
+            ]
+            named = [arg.arg for arg in parameters if arg.arg != "self"]
+            (zero if not named else takes_arguments).add(node.name)
+
+    assert zero | takes_arguments == set(GUARDED_WRITES), (
+        "could not find every guarded write in the source, so this comparison is "
+        f"partly vacuous; missing {sorted(set(GUARDED_WRITES) - (zero | takes_arguments))}"
+    )
+    assert zero == _ZERO_ARG_WRITES, (
+        "the real zero-parameter writes are not the ones the scanner excludes "
+        f"arguments for: source says {sorted(zero)}, _ZERO_ARG_WRITES says "
+        f"{sorted(_ZERO_ARG_WRITES)}"
+    )
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "store.delete_file(path)",
+        "store.upsert_file(path, 1, 'hash')",
+        "store.replace_chunks_for_file(path, [])",
+        "store.replace_file_and_chunks(path=path, mtime=1, content_hash='h', chunks=[])",
+    ],
+    ids=["delete", "upsert", "replace-chunks", "replace-both-kwargs"],
+)
+def test_the_scanner_sees_an_unguarded_write_that_takes_arguments(expression: str) -> None:
+    """Codex's mutation probe, ported: positional AND keyword forms must be seen.
+
+    This is the test the old scanner could not pass. Each of these is a real
+    guarded write with no refusal handling around it, so the scanner must report
+    it with empty coverage — if it returns nothing, the enumeration is blind
+    again and `test_every_guarded_write_in_a_cli_reports_its_refusal` would pass
+    on a CLI that hands the user a traceback.
+    """
+    scan = _WriteCallScan()
+    scan.visit(ast.parse(f"def command(store, path):\n    {expression}\n"))
+    assert scan.sites, f"the scanner did not see {expression}"
+    assert [how for _, _, how in scan.sites] == [""], (
+        f"the scanner saw {expression} but believes it is already covered: {scan.sites}"
+    )
+
+
+def test_the_scanner_still_recognises_coverage_on_an_argument_taking_write() -> None:
+    """The other half of the mutation: covered must read as covered.
+
+    A scanner that reported every argument-taking write as uncovered would fail
+    loudly and get "fixed" by deleting the assertion. Same call, wrapped.
+    """
+    source = f"def command(store, path):\n    with {REPORTER}():\n        store.delete_file(path)\n"
+    scan = _WriteCallScan()
+    scan.visit(ast.parse(source))
+    assert [how for _, _, how in scan.sites] == ["reporter"], scan.sites
+
+
+def test_the_scanner_ignores_a_builtin_update_that_takes_arguments() -> None:
+    """`seen.update(other)` is a set, not the indexer — the one real collision.
+
+    This is why `_ZERO_ARG_WRITES` is a subset rather than the whole set: without
+    it, every `dict`/`set` update in a CLI would be reported as an unguarded
+    write and the enumeration would be unusable.
+    """
+    scan = _WriteCallScan()
+    scan.visit(ast.parse("def command(seen, other):\n    seen.update(other)\n"))
+    assert not scan.sites, f"a set/dict update was mistaken for an indexer write: {scan.sites}"
 
 
 def test_the_writer_set_is_derived_and_still_finds_the_known_writers() -> None:
@@ -314,6 +416,16 @@ def test_index_update_refuses_without_a_traceback_on_an_unstamped_real_index(
     because it passed no model. So the guard fires later, at the write, and
     before this fix that arrived as a bare traceback (review, 2026-11-23). The
     hardcoded enumeration never looked at `cli_index.py`, so nothing caught it.
+
+    THE INSERTION PATH, and it has to be made to be (Codex re-review,
+    2026-12-07). `note.md` originally had no frontmatter, so `parse_file` raised
+    `ValidationError` before any write and, with the file not previously indexed,
+    `update` skipped it without touching the store (`indexer.py:400-409`). The
+    refusal then came from the deletion loop below it (`:415`) removing the
+    seeded `old.md` — making this a duplicate of the delete-path test that
+    follows, while claiming to cover the insertion. Valid frontmatter makes
+    `_index_one` reach `replace_file_and_chunks`, and the spy below asserts the
+    refusal arrives from there and NOT from a deletion.
     """
     import numpy as np
 
@@ -324,7 +436,16 @@ def test_index_update_refuses_without_a_traceback_on_an_unstamped_real_index(
     home = tmp_path / "home"
     (home / "topics").mkdir(parents=True)
     (home / "rekol.config.yaml").write_text("embedding_model: test-hashing\n")
-    (home / "topics" / "note.md").write_text("# note\n\nsomething to index\n")
+    # Valid frontmatter, or `update` skips the file and the refusal comes from
+    # the deletion loop instead — see the docstring.
+    (home / "topics" / "note.md").write_text(
+        "---\n"
+        "name: note\n"
+        "description: a file the insertion path must actually try to index\n"
+        "type: topic\n"
+        "---\n"
+        "\nsomething to index\n"
+    )
     index_dir = tmp_path / "cache"
     monkeypatch.setenv("REKOL_HOME", str(home))
     monkeypatch.setenv("REKOL_INDEX_DIR", str(index_dir))
@@ -333,7 +454,13 @@ def test_index_update_refuses_without_a_traceback_on_an_unstamped_real_index(
         monkeypatch.delenv(var, raising=False)
 
     # SEAL THE PROBE before it runs: every path this command touches must be
-    # inside tmp_path, or the test would write into the developer's real cache.
+    # inside tmp_path. NOT the last line of defence — conftest's autouse
+    # `_isolate_index_cache` already points XDG_CACHE_HOME and the archive at
+    # throwaway dirs for every test in this suite, so a pytest-run probe does not
+    # reach the real `~/.cache` even with REKOL_INDEX_DIR unset. These asserts
+    # make the intent local and fail loudly if that fixture ever stops covering
+    # this path; the escape they describe is one a HAND-RUN shell probe can make,
+    # which is where it actually happened (2026-11-07, into the real archive).
     from rekol.config import load_config
 
     cfg = load_config()
@@ -369,6 +496,23 @@ def test_index_update_refuses_without_a_traceback_on_an_unstamped_real_index(
     )
     seed.close()
 
+    # Which guarded write refused is the whole point of this test, and the exit
+    # code cannot tell us: record the attempts and delegate.
+    attempts: list[str] = []
+    original_replace = IndexStore.replace_file_and_chunks
+    original_delete = IndexStore.delete_file
+
+    def spy_replace(self: IndexStore, *args: object, **kwargs: object) -> None:
+        attempts.append("replace")
+        return original_replace(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    def spy_delete(self: IndexStore, *args: object, **kwargs: object) -> None:
+        attempts.append("delete")
+        return original_delete(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(IndexStore, "replace_file_and_chunks", spy_replace)
+    monkeypatch.setattr(IndexStore, "delete_file", spy_delete)
+
     result = CliRunner().invoke(index_main, ["update"])
 
     assert result.exit_code == 1, result.output
@@ -379,6 +523,12 @@ def test_index_update_refuses_without_a_traceback_on_an_unstamped_real_index(
     assert "error:" in result.output, result.output
     assert "schema is out of date" not in result.output, (
         "exited at the schema gate, so the guarded write was never reached"
+    )
+    assert attempts == ["replace"], (
+        "the refusal did not come from the INSERTION path. Attempts recorded: "
+        f"{attempts}. A leading 'delete' means `note.md` was skipped (frontmatter?) "
+        "and the deletion loop refused instead, which the test below already covers; "
+        "an empty list means no guarded write was reached at all."
     )
 
 
@@ -395,7 +545,13 @@ def test_index_update_reports_a_refusal_from_the_delete_path_too(
     records no model at all.
 
     Sealed deliberately: Codex's original set only REKOL_HOME, and with
-    REKOL_INDEX_DIR unset the index resolves into `~/.cache/rekol/<hash>`.
+    REKOL_INDEX_DIR unset `resolve_index_dir` falls back to
+    `${XDG_CACHE_HOME:-~/.cache}/rekol/<hash>`. Inside this suite that still
+    lands in a tmp dir, because conftest's autouse `_isolate_index_cache`
+    redirects XDG_CACHE_HOME — so the November probes did NOT escape into the
+    real cache, and this pinning is belt-and-braces rather than the thing that
+    prevented it. It earns its place by making the test readable on its own and
+    by failing if that fixture's coverage ever narrows.
     """
     from rekol.cli_index import main as index_main
     from rekol.config import load_config

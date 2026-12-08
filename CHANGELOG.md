@@ -6,6 +6,40 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 ### Fixed
+- **The check that was meant to catch an unreported refusal could not see a
+  write that takes an argument (Codex, 2026-12-07).** The AST scan behind
+  "every guarded write in a CLI reports its refusal" only counted calls with no
+  arguments at all — a restriction that existed to avoid mistaking
+  `some_dict.update(other)` for the indexer's `update()`, but which also
+  excluded `delete_file(path)`, `upsert_file(path, …)`,
+  `replace_chunks_for_file(…)` and `replace_file_and_chunks(…)`: the normal form
+  of every path-taking guarded write.
+  It was missing nothing *today* — all six guarded writes reachable from a
+  `cli_*.py` are a bare `idx.update()` or `idx.rebuild()`, and all six were
+  correctly reported — so this is a latent hole rather than a live bug. But the
+  enumeration was one `store.delete_file(p)` away from passing while blind to
+  it, which is the failure mode it was rebuilt to prevent in the first place.
+  The exclusion now applies only to the three names that genuinely take no
+  parameters, asserted against the real signatures in `store.py` and
+  `indexer.py` so it cannot drift, and seven tests mutate the scanner both ways:
+  an unguarded write with positional args and with keyword args must be seen, a
+  guarded one must still read as covered, and a `set.update(other)` must still
+  be ignored.
+- **A test named for the insertion path was exercising the deletion path.** Its
+  fixture wrote a memory file with no frontmatter, so `index update` failed
+  validation before any store write and — the file never having been indexed —
+  skipped it without touching the store, leaving the refusal to come from the
+  deletion loop removing a seeded row. It therefore duplicated the delete-path
+  test below it while claiming to cover insertion, and the exit code could not
+  tell them apart. The file now carries valid frontmatter and the test records
+  which guarded method was attempted, asserting the refusal arrives from
+  `replace_file_and_chunks` and not from a delete. Confirmed by reverting the
+  frontmatter: the recorded attempt becomes `['delete']`.
+  Also corrected: two comments claimed these probes would otherwise write into
+  the developer's real `~/.cache`. They would not — conftest's autouse
+  `_isolate_index_cache` redirects the cache and archive for every test in the
+  suite — so the pinning is defence in depth, and the escape it describes is one
+  only a hand-run shell probe can make.
 - **A first `rekol review` stamped a dimension it had never measured, and locked
   the correct model out (Codex, 2026-11-23).** Making every `IndexStore`
   construction declare its model (#217) left exactly one that declared a model
