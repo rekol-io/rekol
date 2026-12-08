@@ -407,7 +407,18 @@ class IndexStore:
         # lacks it (it is the migration backstop), so the first writer to claim
         # provenance is the one that needs it to exist. Stamping must not be the
         # thing that crashes.
-        self.conn.executescript(SCHEMA_METADATA)
+        #
+        # `execute`, NOT `executescript` (review, 2026-11-23). `executescript`
+        # issues an implicit COMMIT before it runs, which ENDS THE CALLER'S
+        # TRANSACTION half way through a write: the chunks would be committed
+        # separately from the identity that describes them, and a crash in the
+        # window left behind would leave `metadata` present but EMPTY on an
+        # index whose `user_version` is still 0 -- precisely the shape
+        # `needs_schema_migration` reads as "already migrated, trust it". That
+        # is the laundering this guard exists to prevent, so the fix must not
+        # open a path back to it. The constant is a single statement, so one
+        # `execute` is equivalent and stays inside the caller's transaction.
+        self.conn.execute(SCHEMA_METADATA)
         self._set_metadata_no_commit("embedding_model", embedding_model)
         self._set_metadata_no_commit("embedding_dim", str(dim))
 

@@ -6,6 +6,82 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 ### Fixed
+- **A first `rekol review` stamped a dimension it had never measured, and locked
+  the correct model out (Codex, 2026-11-23).** Making every `IndexStore`
+  construction declare its model (#217) left exactly one that declared a model
+  and **no `dim`** — and `dim` defaults to **384**. So on a machine with no index
+  yet, `review --list` or the hook's `--nudge` created one and branded it with
+  the configured model's name at 384. Configure a 768-dim model and every later
+  *correct* read and write then refused against a width this reader had invented,
+  with the refusal advising "set `embedding_model` back to …" — naming the value
+  already in the config, so the user could not act on it. Only a rebuild
+  recovered it.
+  `--nudge` runs from the SessionEnd hook and must not load an embedder, so this
+  path can never know the real width; not claiming one is the only honest option.
+  It now returns before opening anything when no index exists (no index means
+  nothing indexed, so nothing overdue — the same answer, without creating a
+  file), and passes **no model** when one does, because a reader that only reads
+  timestamps must not claim provenance. The construction enumeration now fails
+  on a model declared without a dimension, so the next one cannot repeat it, and
+  `cli_review` is its single exemption with the reason recorded and two tests
+  holding the reason true.
+  **Found by Codex reviewing the frozen head independently**, not told what an
+  earlier review panel had found — which is also why the two items below count
+  as corroborated rather than merely reported: it reproduced both on its own.
+  Its probes are ported here rather than paraphrased; the atomicity one denies
+  the stamp at the SQLite authorizer boundary, which is stricter than denying it
+  in Python, and its `index update` case reaches the guard through a *deletion*
+  where the other reaches it through a write.
+- **The identity stamp broke the write's own transaction — a regression this PR
+  introduced (review, 2026-11-23).** `stamp_identity_no_commit` has to create the
+  `metadata` table itself now that reads no longer create it, and it did so with
+  `executescript`. Python's `sqlite3` **issues an implicit COMMIT before
+  `executescript` runs**, so a call made from inside `replace_file_and_chunks`'
+  `with self.conn:` block ended the write's transaction half way through.
+  Measured: a `with conn:` block that inserts, calls `executescript`, then
+  raises leaves the insert **committed**, against a clean rollback without it.
+  Two consequences, the second serious: every write paid an extra fsync, and a
+  crash in the window left `metadata` present but **empty** on an index whose
+  `user_version` was still 0 — precisely the shape `needs_schema_migration()`
+  reads as "already migrated, trust it". The fix this PR exists to make had
+  reopened a path back to the laundering it prevents. It is now a single
+  `execute`, which stays inside the caller's transaction, and a test interrupts
+  a write part way and asserts that nothing survives — not the row, not the
+  chunks, and not the table whose mere existence makes an index look migrated.
+- **`rekol index update` still refused with a traceback (review, 2026-11-23).**
+  The command the background auto-reindex hook runs was the one writer left
+  uncovered. Its pre-flight `check_model_identity` is **silent** when the index
+  records no model at all — which is what `capture` produced before #216, since
+  it passed no model — so the guard fires later, at the write, on exactly the
+  2026-08-18 case: a test embedder over a populated real index. `idx.update()`
+  (and `idx.rebuild()`, reachable the same way through a race against the
+  pre-check) now run inside `index_refusals_reported`, so the refusal is
+  `error: …` and exit 1 rather than twenty lines of stack.
+- **The enumeration that was supposed to prevent exactly that had been written
+  by hand.** It iterated a hardcoded dict of three filenames and matched the
+  reporter by scanning an eight-line window above the call — a proximity guess
+  rather than a scope — so `cli_index.py` was simply absent and the gap above
+  stayed green. It now parses each CLI module's real syntax tree, finds every
+  call to a guarded write, and requires each one to be lexically inside either
+  the reporter or a `try` that names `RealIndexClobberError`; both mechanisms
+  count because `search`'s auto-rebuild must not be made to exit through a
+  helper built for writer commands. Two further checks keep it from going
+  blind: the guarded-write names are derived from the methods that really call
+  `_assert_write_allowed()`, and the scan must still find the known writer
+  modules and still find the reporter in use. It found an uncovered call site in
+  `cli_common.py` the moment it was written.
+- **The "legacy" test fixture was at the current schema version.** Building
+  through the store means `init_schema` takes its fresh branch, which stamps
+  `user_version = CURATED_SCHEMA_VERSION` and writes a `schema_version` row — so
+  tests describing a `user_version == 0` index were running against version 5.
+  The fixture takes `user_version` and `keep_schema_version` controls, which
+  makes two shapes reachable for the first time: a genuine pre-versioning index,
+  and the **laundered** one a pre-fix release left behind. That second shape is
+  now filed as **#269** and pinned by a test that asserts the limitation rather
+  than a cure: every release since 2026-06-04 created `metadata` on every open
+  without touching `user_version`, so an index one of them opened is reported as
+  migrated and its unknown provenance trusted. This PR closes the door; it does
+  not detect those already inside, and the release notes say so.
 - **A refused write arrived as a Python traceback (QA, 2026-11-11).** `rekol capture` refused
   correctly on a model switch and then died with about twenty lines of stack, pushing the two
   remedies below it. The refusal is new — before #216 these commands could not refuse at all — so

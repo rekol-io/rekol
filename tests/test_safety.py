@@ -290,7 +290,13 @@ def test_search_schema_selfheal_cannot_clobber_a_legacy_real_index(
 # because "the invariant is asserted where the destruction happens" is the claim.
 
 
-def _legacy_populated_index(db_path: Path, *, keep_metadata_table: bool = True) -> Path:
+def _legacy_populated_index(
+    db_path: Path,
+    *,
+    keep_metadata_table: bool = True,
+    user_version: int | None = None,
+    keep_schema_version: bool = True,
+) -> Path:
     """A real index from before identity stamping: content, no identity row.
 
     The precious shape. Written with the store's own schema so the tables match
@@ -303,6 +309,21 @@ def _legacy_populated_index(db_path: Path, *, keep_metadata_table: bool = True) 
     made about the read path was true of the fixture and false of a real legacy
     index — the read then created the empty table. A fixture that makes the test
     convenient can hide the path production takes.
+
+    `user_version` and `keep_schema_version` exist because the SAME criticism
+    applied one level down (review, 2026-11-23). Building through the current
+    store means `init_schema` takes its fresh branch, which stamps
+    `user_version = CURATED_SCHEMA_VERSION` and writes a `schema_version` row —
+    so the "legacy" index these tests described as `user_version == 0` was in
+    fact at the current version. The two shapes that only reachable with these
+    controls are:
+
+    * ``user_version=0, keep_metadata_table=False`` — a genuine pre-versioning,
+      pre-stamping index.
+    * ``user_version=0, keep_schema_version=False`` — the LAUNDERED shape: an
+      index a pre-fix rekol opened, which created an empty `metadata` table
+      without touching `user_version`. Every released version did this on any
+      read, and :meth:`needs_schema_migration` returns False for it (#269).
     """
     from rekol.store import IndexStore
 
@@ -322,11 +343,18 @@ def _legacy_populated_index(db_path: Path, *, keep_metadata_table: bool = True) 
         ],
     )
     store.conn.execute("DELETE FROM metadata WHERE key IN ('embedding_model','embedding_dim')")
+    if not keep_schema_version:
+        store.conn.execute("DELETE FROM metadata WHERE key = 'schema_version'")
     store.conn.commit()
     store.close()
-    if not keep_metadata_table:
+    if not keep_metadata_table or user_version is not None:
         connection = sqlite3.connect(db_path)
-        connection.execute("DROP TABLE metadata")
+        if not keep_metadata_table:
+            connection.execute("DROP TABLE metadata")
+        if user_version is not None:
+            # PRAGMA takes no parameters, and the value is an int from this
+            # module's own callers, never from input.
+            connection.execute(f"PRAGMA user_version = {int(user_version)}")
         connection.commit()
         connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         connection.close()
@@ -612,17 +640,31 @@ def test_an_absent_content_table_is_not_a_failed_read(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+# The ONE construction allowed to declare nothing, and the reason, which has to
+# stay true: `cli_review._overdue` returns before opening when the DB does not
+# exist and passes no model when it does, so it can neither create nor stamp an
+# index. `--nudge` runs from the SessionEnd hook and must not load an embedder,
+# so it can never establish a real `dim` — and declaring a model without one is
+# what Codex's P2-2 caught (a first-run review branding a fresh index 384).
+# The claim is not taken on trust: the two tests below exercise the command.
+_READERS_THAT_DECLARE_NOTHING = frozenset({"cli_review.py"})
+
+
 def test_every_IndexStore_construction_passes_its_embedding_model() -> None:
     """#217's root: an unstamped index is only reachable if a writer is anonymous.
 
     `capture`, `confirm` and `invalidate` are the three the issue names; a scan
     found `bootstrap` and `propose` (twice) doing the same, plus three paths
-    that look like readers and are not — `cli_review`, `cli_search` and
-    doctor's recall probe all call `init_schema()` so a missing DB does not
-    crash the CLI on first run, which means they create and initialise the file.
+    that look like readers and are not — `cli_search` and doctor's recall probe
+    call `init_schema()` so a missing DB does not crash the CLI on first run,
+    which means they create and initialise the file, and both pass a real `dim`
+    from their embedder.
 
-    NO ALLOWLIST. An exemption needs a reason, a reason has to be true, and the
-    only available reason ("it cannot write") is false for all three.
+    ONE EXEMPTION, AND IT HAD TO BE EARNED. `cli_review` was in the list above
+    until review showed that declaring a model there was itself the bug: with no
+    embedder it had no dimension to declare, so it stamped the default. It now
+    creates nothing and stamps nothing, which makes "it cannot write" true for
+    it rather than merely claimed — see `_READERS_THAT_DECLARE_NOTHING`.
 
     THIS CHECK WAS WEAK AND REVIEW BROKE IT (#266). The first version searched
     the call text for the word `embedding_model`, so it accepted
@@ -643,6 +685,7 @@ def test_every_IndexStore_construction_passes_its_embedding_model() -> None:
         names.update(re.findall(r"^\s*(\w+)\s*=\s*IndexStore\s*$", text, re.M))
 
     anonymous: list[str] = []
+    model_without_dim: list[str] = []
     found = 0
     for path in sorted(source_dir.rglob("*.py")):
         raw = path.read_text(encoding="utf-8")
@@ -658,10 +701,21 @@ def test_every_IndexStore_construction_passes_its_embedding_model() -> None:
                     depth += {"(": 1, ")": -1}.get(text[i], 0)
                     i += 1
                 call = text[match.end() : i]
+                line = text[: match.start()].count(chr(10)) + 1
+                where = f"{path.name}:{line}"
                 value = re.search(r"embedding_model\s*=\s*([^,)\s]+)", call)
-                if value is None or value.group(1) == "None":
-                    line = text[: match.start()].count(chr(10)) + 1
-                    anonymous.append(f"{path.name}:{line}")
+                declares_model = value is not None and value.group(1) != "None"
+                if not declares_model:
+                    if where.split(":")[0] not in _READERS_THAT_DECLARE_NOTHING:
+                        anonymous.append(where)
+                elif not re.search(r"\bdim\s*=", call):
+                    # A MODEL WITHOUT A DIMENSION IS WORSE THAN NEITHER, which
+                    # this check learned the hard way (Codex P2-2, 2026-11-23).
+                    # `dim` DEFAULTS TO 384, so declaring a model without one
+                    # stamps a width the caller never established: a first-run
+                    # `review --list` under a 768-dim model branded the index
+                    # 384, and every later correct write refused against it.
+                    model_without_dim.append(where)
 
     # EXACT, not a floor: the floor was the weak part. If a construction is
     # added or removed, this number is meant to be updated deliberately —
@@ -673,6 +727,10 @@ def test_every_IndexStore_construction_passes_its_embedding_model() -> None:
     assert not anonymous, (
         "these IndexStore constructions do not declare a real embedding model, so they can "
         "write an index with no recorded provenance:\n  " + "\n  ".join(anonymous)
+    )
+    assert not model_without_dim, (
+        "these IndexStore constructions declare a model but no dimension, so they stamp the "
+        "DEFAULT 384 as if it were measured:\n  " + "\n  ".join(model_without_dim)
     )
 
 
@@ -888,3 +946,245 @@ def test_an_adopting_write_creates_the_metadata_table_it_needs(tmp_path: Path) -
     assert store.get_metadata("embedding_model") == REAL_MODEL
     assert store.get_file("/real/precious.md") is not None
     store.close()
+
+
+# ---------------------------------------------------------------------------
+# The stamp must not break the caller's transaction (review, 2026-11-23)
+# ---------------------------------------------------------------------------
+# `stamp_identity_no_commit` has to create the `metadata` table itself, because
+# `init_schema` no longer creates it on a legacy index. It first did that with
+# `executescript`, which issues an implicit COMMIT -- ending the write's
+# transaction half way through. Measured: a `with conn:` block that inserts,
+# calls `executescript`, then raises leaves the insert COMMITTED.
+#
+# The consequence is the very state this guard exists to prevent. A crash in
+# that window leaves `metadata` present but EMPTY on an index whose
+# `user_version` is still 0, which `needs_schema_migration` reads as "already
+# migrated, trust it".
+
+
+def test_a_write_that_fails_part_way_commits_nothing_not_even_the_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """All of it, or none of it -- the table included.
+
+    The genuine legacy shape: pre-versioning (`user_version == 0`) with no
+    `metadata` table at all, so the adopting write is the thing that creates it.
+    """
+    from rekol.store import IndexStore
+
+    db_path = _legacy_populated_index(
+        tmp_path / "index.db", keep_metadata_table=False, user_version=0
+    )
+    store = _reopen(db_path, REAL_MODEL)
+    assert "metadata" not in store.list_tables(), "fixture did not produce the legacy shape"
+    assert store.needs_schema_migration(), "fixture is not a legacy index before the write"
+
+    # Fail AFTER the table is created but before the stamp is written, which is
+    # exactly the window the implicit COMMIT opened.
+    calls: list[str] = []
+    real_setter = IndexStore._set_metadata_no_commit
+
+    def fail_on_the_stamp(self: IndexStore, key: str, value: str) -> None:
+        calls.append(key)
+        if key == "embedding_model":
+            raise RuntimeError("process dies here")
+        real_setter(self, key, value)
+
+    monkeypatch.setattr(IndexStore, "_set_metadata_no_commit", fail_on_the_stamp)
+
+    with pytest.raises(RuntimeError):
+        store.replace_file_and_chunks(
+            path="/real/added.md",
+            mtime=2,
+            content_hash="f00d",
+            chunks=[
+                {
+                    "text": "half-written",
+                    "line_start": 1,
+                    "line_end": 1,
+                    "embedding": np.zeros(4, dtype=np.float32),
+                }
+            ],
+        )
+    assert calls, "the stamp was never reached, so this test proves nothing"
+
+    monkeypatch.undo()
+    store.close()
+
+    # Nothing survived: not the row, not the chunks, and not the table whose
+    # mere existence would make the index look migrated.
+    after = _reopen(db_path, REAL_MODEL)
+    assert "metadata" not in after.list_tables(), (
+        "the CREATE TABLE committed independently of the write -- "
+        "an interrupted write now launders the index"
+    )
+    assert after.get_file("/real/added.md") is None, "a failed write left its file row behind"
+    assert after.get_file("/real/precious.md") is not None, "the failed write ate existing data"
+    assert after.needs_schema_migration(), "an interrupted write made a legacy index look migrated"
+    after.close()
+
+
+def test_the_laundered_shape_is_the_one_a_pre_fix_release_left_behind(tmp_path: Path) -> None:
+    """Pins what #269 is about, so the issue cannot drift from the code.
+
+    Every release since C4 created `metadata` on every open without touching
+    `user_version`. This is that residue: an empty table, version still 0. The
+    fix in this PR stops NEW instances; it cannot detect existing ones, and this
+    test records that honestly rather than asserting a cure that does not ship.
+    """
+    db_path = _legacy_populated_index(
+        tmp_path / "index.db", user_version=0, keep_schema_version=False
+    )
+    store = _reopen(db_path, REAL_MODEL)
+
+    assert "metadata" in store.list_tables()
+    assert store.get_metadata("embedding_model") is None
+    assert store.get_metadata("schema_version") is None
+    assert int(store.conn.execute("PRAGMA user_version").fetchone()[0]) == 0
+
+    # The honest, documented limitation: this index IS of unknown provenance and
+    # is nonetheless reported as migrated. `user_version == 0` with no
+    # `schema_version` row is the signal #269 would key on.
+    assert not store.needs_schema_migration(), (
+        "if this now returns True, #269 was fixed -- update this test and the issue"
+    )
+    store.close()
+
+
+# ---------------------------------------------------------------------------
+# Codex's three reproduced findings on `531158f`, ported (2026-11-23)
+# ---------------------------------------------------------------------------
+# Codex reviewed the frozen head independently, without being told what the
+# 4-agent panel had found, and reproduced both of the panel's P2s plus one more.
+# Its probes are kept here rather than paraphrased, because two of them test the
+# boundary more precisely than the panel's did.
+#
+# Sealing note: Codex's originals set REKOL_HOME but left REKOL_INDEX_DIR alone,
+# and the index resolves to `~/.cache/rekol/<hash>` when that is unset — so the
+# ported versions pin it into tmp and ASSERT the resolved path before running,
+# or an assertion about "no index was created" would be inspecting the
+# developer's real cache instead of the fixture.
+
+
+def _one_chunk(text: str) -> dict:
+    return {
+        "text": text,
+        "line_start": 1,
+        "line_end": 1,
+        "embedding": np.zeros(4, dtype=np.float32),
+    }
+
+
+def test_a_denied_stamp_insert_rolls_back_the_file_and_chunks(tmp_path: Path) -> None:
+    """Codex's P2-1 probe: deny the stamp at the SQLITE boundary, not in Python.
+
+    This covers the case the other atomicity test does not. There the `metadata`
+    table was absent, so the rollback under test was the CREATE. Here the table
+    already exists, so the only thing left to fail is the stamp INSERT — and
+    `executescript` had committed the file and chunks before it was attempted.
+
+    The hash detail is the sharp end: a committed `new-hash` means the next
+    incremental update sees the file as unchanged and SKIPS it, so the write
+    that failed is never retried.
+    """
+    db_path = tmp_path / "index.db"
+    store = _reopen(db_path, REAL_MODEL)
+    store.init_schema()
+    store.replace_file_and_chunks(
+        path="/note.md", mtime=1, content_hash="old-hash", chunks=[_one_chunk("old")]
+    )
+
+    def deny_metadata_insert(action: int, arg1: str, *rest: object) -> int:
+        if action == sqlite3.SQLITE_INSERT and arg1 == "metadata":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    store.conn.set_authorizer(deny_metadata_insert)
+    try:
+        with pytest.raises(sqlite3.DatabaseError):
+            store.replace_file_and_chunks(
+                path="/note.md", mtime=2, content_hash="new-hash", chunks=[_one_chunk("new")]
+            )
+    finally:
+        store.conn.set_authorizer(None)
+
+    surviving = (
+        store.get_file("/note.md")["content_hash"],
+        store.all_chunks_for_file("/note.md")[0]["text"],
+    )
+    store.close()
+    assert surviving == ("old-hash", "old"), (
+        "a failed write committed its data without its identity; and because the hash "
+        f"landed, the next update would skip the file rather than retry it (got {surviving})"
+    )
+
+
+def _sealed_review_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str):
+    """A memory home whose index provably resolves inside `tmp_path`."""
+    from rekol.config import load_config
+
+    home = tmp_path / "memory"
+    home.mkdir()
+    (home / "rekol.config.yaml").write_text(f"embedding_model: {model}\n")
+    monkeypatch.setenv("REKOL_HOME", str(home))
+    monkeypatch.setenv("REKOL_INDEX_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("REKOL_ARCHIVE_DIR", str(tmp_path / "archive"))
+    for var in ("MEMORY_HOME", "REKOL_TOOLS_HOME"):
+        monkeypatch.delenv(var, raising=False)
+    cfg = load_config()
+    assert tmp_path in cfg.index_db_path.parents, f"index escaped tmp: {cfg.index_db_path}"
+    return cfg
+
+
+def test_a_first_run_review_does_not_invent_a_model_dimension(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex's P2-2: `review` stamped the DEFAULT 384 for a 768-dim model.
+
+    No model is downloaded — the test supplies the real width itself and asks
+    whether the identity `review` left behind agrees with it.
+    """
+    from click.testing import CliRunner
+
+    from rekol.cli_review import main as review_main
+    from rekol.store import IndexStore
+
+    model = "BAAI/bge-base-en-v1.5"  # a real 768-dim model
+    cfg = _sealed_review_home(tmp_path, monkeypatch, model)
+
+    result = CliRunner().invoke(review_main, ["--list"])
+    assert result.exit_code == 0, result.output
+
+    store = IndexStore(db_path=cfg.index_db_path, dim=768, embedding_model=model)
+    try:
+        # Must not raise: the stored identity (if any) has to agree with the real
+        # width. Before the fix this raised "stored 384 versus wanted 768" for
+        # the SAME model name, and the message's "set embedding_model back to
+        # 'BAAI/bge-base-en-v1.5'" named the value already in the config.
+        store.check_model_identity(model, 768)
+    finally:
+        store.close()
+
+
+def test_a_first_run_review_creates_no_index_at_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stronger half of product's ruling: nothing is created, not just unstamped.
+
+    `--nudge` is what the SessionEnd hook runs, so it must not bring an index
+    into existence as a side effect of asking whether anything is overdue.
+    """
+    from click.testing import CliRunner
+
+    from rekol.cli_review import main as review_main
+
+    cfg = _sealed_review_home(tmp_path, monkeypatch, "BAAI/bge-base-en-v1.5")
+    assert not cfg.index_db_path.exists(), "fixture started with an index"
+
+    for args in (["--list"], ["--nudge"]):
+        result = CliRunner().invoke(review_main, args)
+        assert result.exit_code == 0, f"{args}: {result.output}"
+        assert not cfg.index_db_path.exists(), (
+            f"`review {args[0]}` created {cfg.index_db_path} on a machine with no index"
+        )

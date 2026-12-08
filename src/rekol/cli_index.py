@@ -6,7 +6,7 @@ import sys
 
 import click
 
-from rekol.cli_common import warn_skipped_files
+from rekol.cli_common import index_refusals_reported, warn_skipped_files
 from rekol.config import load_config
 from rekol.embeddings import get_embedder
 from rekol.index_lock import IndexBusyError, index_lock_path, index_write_lock
@@ -61,7 +61,13 @@ def rebuild() -> None:
         # (blocking) for any in-flight update to finish first; the lock releases
         # automatically on process death, so it can never wedge.
         with index_write_lock(index_lock_path(cfg.index_dir), blocking=True):
-            stats = idx.rebuild()
+            # The pre-check above takes the same arguments as the guard inside
+            # `rebuild`'s swap, so the two can only disagree if something stamps
+            # the index in between. Rare, but a race is not a reason to show a
+            # traceback, and reporting it here is what lets the enumeration test
+            # require EVERY write call site to be covered with no exemptions.
+            with index_refusals_reported():
+                stats = idx.rebuild()
         warn_skipped_files(stats)
         click.echo(
             f"indexed {stats.files_indexed} files "
@@ -116,7 +122,15 @@ def update() -> None:
         # background auto-reindex hook runs; a blocked hook process must not hang.
         try:
             with index_write_lock(index_lock_path(cfg.index_dir), blocking=False):
-                stats = idx.update()
+                # The pre-flight `check_model_identity` above is SILENT when the
+                # index records no model at all -- which is the shape `capture`
+                # produced before #216, since it passed no model. So the guard
+                # can still refuse here, on exactly the 2026-08-18 case (a test
+                # embedder over a populated real index), and this command is
+                # what the background auto-reindex hook runs. It must refuse
+                # with a message, not twenty lines of stack.
+                with index_refusals_reported():
+                    stats = idx.update()
                 warn_skipped_files(stats)
                 click.echo(
                     f"updated {stats.files_indexed} files, "
