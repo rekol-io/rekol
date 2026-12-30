@@ -6,7 +6,7 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [0.7.8] - <tag date>
+## [0.7.9] - 2026-12-30
 ### Added
 - **`migrate repo` now leaves a repository's own `MEMORY.md` alone.** The only justification for
   touching that file is Claude Code's autoMemory, which injects
