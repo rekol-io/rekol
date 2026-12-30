@@ -1,6 +1,18 @@
 # Memory Index (always-on)
 
+<!-- rekol:read-first -->
+> **Read first: this index may arrive cut off.** If the session-start output says it was truncated or "Output too large", Read this whole file before your first action, and again after every compaction. The parts you did not see still apply.
+>
+> **Always:**
+> 1. Before saying you do not know or do not have something, run `rekol search "<phrase>" --top 5`.
+<!-- Add your own must-never-miss rules above this line as "> 2. ...", one rule per line. Keep this block short: it has to survive when everything below it is lost. -->
+>
+> Scenario rules are in `when/`, facts are in `topics/`. Both are listed below.
+<!-- /rekol:read-first -->
+
 This file is re-injected into every Claude session. Pointers below are phrased as triggers — read the referenced file when the trigger matches the user's request.
+
+Order matters: when this file is cut short, the end is lost first. Put the rules that must never be missed at the top, keep each trigger line to one rule, and put the detail in the linked file.
 
 New here? Read the docs tour `docs/anatomy-of-good-memory.md` in the rekol repo once — it explains what each layer (`always/`/`when/`/`topics/`/`knowledge/`) is for and what makes a memory worth keeping. Each layer file in this pack also carries a short directive telling the assistant what to learn and record there.
 

@@ -5,6 +5,22 @@ All notable changes to this project are documented here. Format follows
 follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+### Added
+- **A read-first block at the top of the index, for the rules that must never be missed (#274).**
+  When a session-start output is cut short, the end of the index is lost first. The scaffold
+  `REKOL.md` now opens with a short block between `<!-- rekol:read-first -->` markers: it tells the
+  model to read the whole file if the index arrived cut off, to run `rekol search` before saying it
+  does not know something, and leaves room for your own always-apply rules.
+  - `rekol read-first` offers the block to an index that predates it. It prints the exact change as
+    a diff and writes only when you say yes, after copying the original beside the file. Nothing
+    already in the index is changed, and running it again does nothing. `--check` only reports.
+  - `./install.sh` never writes the block to an existing index; it names the command instead.
+  - `rekol doctor` reports a `read-first block` line: whether the index has the block, and whether
+    it ends within the 2,000-byte preview that survives when an output is cut. This is advice, not
+    a failure.
+  - `docs/anatomy-of-good-memory.md` explains how to order an index: must-never-miss rules first,
+    one rule per trigger line, detail in the linked files.
+
 ### Fixed
 - **A large always-on index was mostly not delivered at session start, with no warning (#274).**
   Claude Code caps a hook's inline output (measured near 10,000 bytes) and replaces anything larger

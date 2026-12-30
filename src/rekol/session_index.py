@@ -68,6 +68,19 @@ class SessionIndexRender:
         return header + body + footer
 
 
+def resolve_index_path(memory_home: Path) -> Path | None:
+    """The index file the SessionStart hook loads from ``memory_home``, if any.
+
+    ``REKOL.md`` wins and ``MEMORY.md`` is the fallback, the same order the hook
+    uses, so every caller judges the file the model is actually given.
+    """
+    for index_name in ("REKOL.md", "MEMORY.md"):
+        candidate = memory_home / index_name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def resolve_budget_bytes() -> int:
     """The index budget: ``REKOL_SESSION_INDEX_BUDGET`` when valid, else the default.
 

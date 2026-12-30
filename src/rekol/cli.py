@@ -23,6 +23,7 @@ from rekol.cli_init import main as init_cmd
 from rekol.cli_invalidate import main as invalidate_cmd
 from rekol.cli_migrate import main as migrate_grp
 from rekol.cli_propose import main as propose_cmd
+from rekol.cli_read_first import main as read_first_cmd
 from rekol.cli_resume import main as resume_grp
 from rekol.cli_review import main as review_cmd
 from rekol.cli_search import main as search_cmd
@@ -56,6 +57,7 @@ main.add_command(archive_cmd, name="archive")
 main.add_command(import_cmd, name="import")
 main.add_command(init_cmd, name="init")
 main.add_command(doctor_cmd, name="doctor")
+main.add_command(read_first_cmd, name="read-first")
 main.add_command(coverage_cmd, name="coverage")
 main.add_command(include_grp, name="include")
 main.add_command(task_grp, name="task")
