@@ -102,3 +102,23 @@ def test_footer_is_capped_with_overflow_count(tmp_path, monkeypatch):
     assert "…and 3 more" in result.output
     # Exactly 6 bullet lines shown.
     assert sum(1 for ln in result.output.splitlines() if ln.startswith("  · ")) == 6
+
+
+def test_footer_stays_inside_its_byte_bound_whatever_the_reasons_say(tmp_path, monkeypatch):
+    # #274: the footer shares the hook's output cap with the index. A suspect
+    # reason is free text, and one long one cost the whole index its delivery.
+    from rekol.session_index import CONFIDENCE_FOOTER_MAX_BYTES
+
+    _seed(tmp_path, monkeypatch)
+    for i in range(9):
+        _always(
+            tmp_path,
+            f"file{i}",
+            suspected_at="2026-06-01T10:00:00-07:00",
+            suspect_reason="é vidence " * 400,
+        )
+    result = CliRunner().invoke(session_confidence, [])
+    assert result.exit_code == 0
+    assert len(result.output.encode("utf-8")) <= CONFIDENCE_FOOTER_MAX_BYTES
+    assert "always/file0.md" in result.output
+    assert "…and 3 more" in result.output

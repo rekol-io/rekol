@@ -5,6 +5,29 @@ All notable changes to this project are documented here. Format follows
 follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+### Fixed
+- **A large always-on index was mostly not delivered at session start, with no warning (#274).**
+  Claude Code caps a hook's inline output (measured near 10,000 bytes) and replaces anything larger
+  with a short preview. The SessionStart hook printed the whole index regardless, so once
+  `REKOL.md` outgrew the cap the model received only its first lines, the hook still exited 0 and
+  `rekol doctor` stayed green. Rules further down behaved as if they had never been written.
+  - The hook's first line now says where the index is, tells the model to read the file in full if
+    the output is cut off and again after every compaction, and to run `rekol search` before saying
+    it does not know something. It does not depend on what the index contains.
+  - The index is emitted within an 8,000-byte budget (`REKOL_SESSION_INDEX_BUDGET` overrides it).
+    Over budget, rekol cuts it at a line boundary itself and marks the cut in the line before and
+    the line after, each with the path to read. If `rekol` cannot run, the hook falls back to
+    printing the whole file as before.
+  - The limit covers everything the hook prints, not only the index. The confidence footer for
+    always-on memories is now held to 1,000 bytes (a long "suspect" reason is clipped), and the
+    index budget is lowered when a long memory-home path or an oversized override would otherwise
+    push the total past the cap.
+  - `rekol doctor` now reports a `session-start index` finding: a problem when the index is over
+    budget, naming its size, how many lines are delivered and the first line left out.
+  - Existing installs get the new hook command on the next `./install.sh`; the installer already
+    upgrades the memory-loader command in place.
+  - If doctor reports this, shorten the index: rules that must never be missed first, one rule per
+    line, detail in `when/` and `topics/` files.
 
 ## [0.7.9] - 2026-12-30
 ### Added

@@ -775,6 +775,72 @@ def _check_index_file_migration(memory_home: Path) -> list[Finding]:
     ]
 
 
+def _check_session_start_budget(memory_home: Path) -> list[Finding]:
+    """Report an always-on index too large to be delivered whole at session start (#274).
+
+    Claude Code cuts a hook output past its inline cap down to a short preview.
+    Before #274 the hook printed the whole index regardless, so an index that had
+    outgrown the cap was mostly never seen by the model, while this report stayed
+    green. The hook now cuts the index itself and says so; this check tells the
+    user, who is the only one able to shorten the file.
+
+    Uses the same renderer as the hook, so the two cannot disagree about whether
+    an index fits. Silent when no index file exists: the seeding and coverage
+    checks already report that, and a second finding would double one problem.
+    """
+    from rekol.session_index import render_session_index, resolve_budget_bytes
+
+    index_path = memory_home / "REKOL.md"
+    if not index_path.is_file():
+        index_path = memory_home / "MEMORY.md"
+    if not index_path.is_file():
+        return []
+
+    label = "session-start index"
+    try:
+        render = render_session_index(index_path, resolve_budget_bytes())
+    except OSError as error:
+        return [
+            Finding(
+                label=label,
+                status=Status.PROBLEM,
+                detail=f"{index_path} could not be read ({error}), so its size is unknown",
+                remedy="fix the file's permissions, then re-run `rekol doctor`",
+            )
+        ]
+
+    if not render.is_truncated:
+        return [
+            Finding(
+                label=label,
+                status=Status.OK,
+                detail=(
+                    f"{index_path.name} is {render.total_bytes} bytes, within the "
+                    f"{render.budget_bytes}-byte session-start budget"
+                ),
+            )
+        ]
+
+    dropped_preview = (render.first_dropped_line or "").strip()[:100]
+    return [
+        Finding(
+            label=label,
+            status=Status.PROBLEM,
+            detail=(
+                f"{index_path.name} is {render.total_bytes} bytes, over the "
+                f"{render.budget_bytes}-byte session-start budget: only lines 1-"
+                f"{render.shown_lines} of {render.total_lines} are delivered at session "
+                f"start. First line left out: {dropped_preview!r}"
+            ),
+            remedy=(
+                f"shorten {index_path.name}: put the rules that must never be missed "
+                "first, keep each line to one rule, and move detail into when/ and "
+                "topics/ files"
+            ),
+        )
+    ]
+
+
 def _check_curated_coverage(cfg: Config, embedder: BaseEmbedder) -> list[Finding]:
     """Disk-vs-index coverage for the curated store (#123).
 
@@ -2317,6 +2383,7 @@ def run_doctor(cfg: Config, embedder: BaseEmbedder, *, deep: bool = False) -> Do
         )
     ]
     findings.extend(_check_index_file_migration(cfg.memory_home))
+    findings.extend(_check_session_start_budget(cfg.memory_home))
     findings.extend(_check_curated_index(cfg, embedder))
     findings.extend(_check_curated_coverage(cfg, embedder))
     findings.extend(_check_session_index(cfg, embedder))
