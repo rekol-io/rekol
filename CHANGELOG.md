@@ -5,6 +5,112 @@ All notable changes to this project are documented here. Format follows
 follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [0.7.8] - <tag date>
+### Added
+- **`migrate repo` now leaves a repository's own `MEMORY.md` alone.** The only justification for
+  touching that file is Claude Code's autoMemory, which injects
+  `~/.claude/projects/<slug>/memory/MEMORY.md` into every session — so a migrated auto-memory
+  directory must not leave one behind. Outside that tree the file is quite possibly tracked by the
+  user's own repo (rekol ships one in its template), where archiving it would relocate tracked
+  content and drop an untracked `old-memory-archive/` into their working copy. It is now left in
+  place and **said so explicitly**, not merely skipped in silence — silence would be
+  indistinguishable from the behaviour that moved it.
+  The decision keys on *where the directory is*, not which subcommand was typed, so `migrate repo`
+  pointed at a real auto-memory dir and `migrate auto` reaching the same dir agree about it. A
+  relocated `CLAUDE_CONFIG_DIR` is honoured (#165).
+- **`doctor` now classifies every `rekol` on PATH by static inspection, and probes what the hooks
+  actually recorded (#203).** A console script can be left pointing at an interpreter where the
+  package no longer resolves, so every call through it dies with
+  `ModuleNotFoundError: No module named 'rekol'`. An interactive shell resolves the working
+  wrapper first, so `command -v rekol` is green and `doctor` passed — while a **hook**, whose PATH
+  order differs, resolves the orphan and the session starts with no memory and nothing saying so.
+  **No program found on PATH is executed.** `--version` is not a safety boundary for an arbitrary
+  program named `rekol`: it can mutate state, read stdin, spawn children or hang, and bounding
+  each candidate still let a scripted `doctor` stall for minutes. (The one thing that *is*
+  executed is a path rekol itself recorded in a hook command — bounded at 5s, in its own process
+  group, killed as a group on timeout, and memoised per path.) Classification reads the shebang
+  and, for a
+  direct Python interpreter, that interpreter's `site-packages` — including following an editable
+  install's `.pth` to its target, because `dist-info` proves a package was *installed*, not that it
+  *resolves*. The real orphan was exactly that shape: `dist-info` present, `.pth` pointing at a
+  deleted worktree.
+  Only exact evidence authorises removal advice — a missing Python interpreter, an absolute-path
+  `.pth` whose target has no `rekol/__init__.py`, or a
+  `site-packages` that was read and does not resolve `rekol`. A non-Python or `env`-resolved
+  shebang is **not classified** (the shipped shim is `#!/usr/bin/env bash`, and "bash has no
+  site-packages" would have advised deleting a working shim), and a `site-packages` that cannot be
+  located or read is **cannot-tell**, never "absent" — reading cannot-tell as absent is the same
+  mistake as #218. A setuptools *finder* `.pth` and a relative-path `.pth` are both cannot-tell:
+  the first resolves through an import hook that would have to be executed, the second against a
+  `sys.path` base we are only guessing at. Both are healthy layouts that an earlier version
+  reported as orphans with removal advice.
+  Hook executability is now its own check that runs **unconditionally**. `unrunnable_hooks()` has
+  existed since #159, but `doctor` only reached it from inside the install-drift check, which
+  returns early with no manifest — so wired-but-dead hooks went unprobed on any machine without
+  one, though probing them needs nothing from the manifest (#215).
+  **Stated limit — this is detection, not prevention.** The PATH walk sees only the PATH of the
+  process running `doctor`, so an entry present solely on a hook's PATH is invisible from there; a
+  green line reports *resolvability*, not a proven hook path. The companion check verifies that the
+  recorded fallback is **runnable**, and does not establish which executable a hook resolves — a
+  hook prefers whatever `command -v rekol` finds in its own environment, and reaches the fallback
+  only when that fails. So in the originally filed failure, where the orphan comes first on the
+  hook's PATH, neither check fires. Preventing that requires preferring the recorded path, which is
+  a separate change.
+- **`uninstall.sh` now names `rekol` console scripts belonging to other interpreters (#203).**
+  It only ever considered `${BIN_DIR}/rekol`, so a script installed through a different
+  interpreter survived an uninstall completely. Reported rather than deleted, deliberately: those
+  files belong to Python environments this installer never created, often need root, and may be
+  an unrelated tool named `rekol`. Deleting another installation's files to finish our own
+  uninstall is not a trade worth making silently — naming them exactly is. It also **never
+  executes** anything it finds on PATH, including under `--dry-run`: a dry run that runs
+  strangers' binaries is not a dry run. Detection is the shebang alone, so it names the
+  definitive case (a Python interpreter that no longer exists) and refers the rest to
+  `doctor`, which holds the full classifier.
+- **`doctor` reports when `rekol --version` disagrees with the code being run (#203).**
+  `cli.py` uses `@click.version_option(package_name="rekol")`, which reads the installed
+  distribution's metadata. For an **editable** install that metadata is frozen at install time,
+  so `--version` keeps reporting whatever was current when `pip install -e` last ran while the
+  source tree moves on. Measured on a live machine: `--version` said 0.5.5 while the executing
+  code was 0.6.1 — six patch releases apart, and that stale number was repeated in coordination
+  notes for days. INFO rather than a problem, since a drifting editable install is the normal
+  state of a development checkout.
+- **Auto-resume's freeze classifier is pinned against the codes real freezes actually produce
+  (#143).** Measured on a live journal (64 entries): `rate_limit` ×30, `server_error` ×26,
+  `authentication_failed` ×5, `invalid_request` ×3. The classifier is **correct on all 64** —
+  only `rate_limit` is treated as resumable — but `authentication_failed` had no test at all
+  despite being the second most common non-resumable code, and the existing `server_error` test
+  supplies prose that real payloads never carry (`error` holds a bare code, with no `message`
+  key), so a regression depending on that prose would have slipped past it. The new test uses
+  the real payload shape and was confirmed to fail when `authentication_failed` is added to
+  `LIMIT_ERROR_TYPES`.
+  Also measured, and relevant to the feature's design: of the 30 resumable freezes **only 2
+  carry a parseable reset time**. The "reset-aware" path the issue is named for therefore fires
+  on 2 of 30 real cases, with the fixed `FALLBACK_DELAY_MINUTES` branch handling the rest —
+  recorded on the issue rather than changed here, since what to do about it is a design call.
+- **`doctor` now reports a store holding both `REKOL.md` and `MEMORY.md`.** The
+  `MEMORY.md` → `REKOL.md` rename shipped without a migration: the SessionStart hook resolves
+  `REKOL.md` and falls back to `MEMORY.md`, so **the fallback was the entire migration strategy**
+  — and it only fires when `REKOL.md` is absent. Where both exist, `MEMORY.md` is never read and
+  anything living only there is silently unreachable.
+  Found on a live machine (shipwright, 2026-10-08): both files present, contents diverged, neither
+  a superset — `MEMORY.md` held the infra/topic pointers while `REKOL.md` held the always-on
+  rules. A session read one and got a partial picture with nothing saying so. This is the fourth
+  instance of the same half-finished rename, after #177 (`skill.md`), #188 (`NON_MEMORY_FILES`)
+  and doctor's own exclusion prose.
+  The check reports the byte sizes, names which file is actually read, and gives a different
+  remedy for identical copies (remove the redundant one) than for diverged ones (diff, fold, then
+  remove). Deliberately silent when only `MEMORY.md` exists — that is the un-migrated state the
+  fallback handles correctly, and a check that fires on the healthy path gets ignored.
+
+### Changed
+- The marker is written **after** the legacy pointer is archived, not before, so a failed archive
+  leaves nothing claiming the directory is done. The previous order's stated rationale was false:
+  it claimed the reverse would let a re-run re-migrate already-archived content, but
+  `discover_files_in_dir` iterates files only and never recurses, so the archive cannot be
+  re-discovered. The order is now asserted by observing the calls — the earlier test compared
+  mtimes, which a move preserves, so marker-first passed it too.
+
 ### Fixed
 - **The check that was meant to catch an unreported refusal could not see a
   write that takes an argument (Codex, 2026-12-07).** The AST scan behind
@@ -33,10 +139,15 @@ follow [Semantic Versioning](https://semver.org/).
   **What this check does and does not promise**, now stated where it is
   implemented rather than implied: it is a bounded lexical convention, not a
   call-graph. It verifies that every *direct* call it can see sits inside a
-  reporting construct. It does not prove a refusal is reported — a `with` that
-  swallows the error, a helper outside the scanned glob, or a write reached by
-  a route it cannot follow are all outside its reach, and the last of those is
-  reported as uncovered rather than passed.
+  reporting construct, and it does not prove a refusal is reported.
+  Two unsupported references it DOES recognise — an attribute load not in call
+  position (`remove = store.delete_file`) and a literal
+  `getattr(store, "delete_file")` — are reported as uncovered, so they fail the
+  check rather than passing quietly. Everything else is simply outside its
+  reach and it makes no claim either way: a `with` block that swallows the
+  error, a helper in a module the glob does not read, and above all a **dynamic
+  `getattr(store, name)`, which is invisible to it** — not reported, not
+  covered, untested.
 - **A test named for the insertion path was exercising the deletion path.** Its
   fixture wrote a memory file with no frontmatter, so `index update` failed
   validation before any store write and — the file never having been indexed —
@@ -155,9 +266,12 @@ follow [Semantic Versioning](https://semver.org/).
   the outcome that function's own comment says it exists to prevent. The table is no longer created
   on an existing index that lacks it; reads do not need it (`get_metadata` returns None by design
   when it is absent), and a writer that claims provenance creates it itself, as the sessions store
-  already did. Measured: a real-model read now adds no table, leaves the file byte-identical and
-  keeps `needs_schema_migration()` true, while an adopting write still creates the table, stamps,
-  and preserves the user's rows.
+  already did. Measured at the store: opening a legacy index to read adds no table and leaves the
+  file byte-identical, so `needs_schema_migration()` stays true. That is what lets `rekol search`
+  notice. A test embedder's read never adopts the index; a real-model `rekol search` sees it is
+  outdated and rebuilds it once from the memory files (#192's self-heal), so the first search after
+  upgrading can be slower. An adopting write still creates the table, stamps the index, and keeps
+  the user's rows.
   **My own claim about this was wrong, and the fixture is why.** I reported the read path as
   byte-identical; it was, for a fixture that deleted the identity ROWS but kept the table. A genuine
   legacy index has no `metadata` table at all, which is the shape QA measured. The fixture now
@@ -249,112 +363,6 @@ follow [Semantic Versioning](https://semver.org/).
   tested. Accepted limit, stated in the code: an in-place overwrite that leaves size **and**
   mtime unchanged within one process is invisible to that key.
 
-## [0.7.0] - 2026-11-08
-### Added
-- **`migrate repo` now leaves a repository's own `MEMORY.md` alone.** The only justification for
-  touching that file is Claude Code's autoMemory, which injects
-  `~/.claude/projects/<slug>/memory/MEMORY.md` into every session — so a migrated auto-memory
-  directory must not leave one behind. Outside that tree the file is quite possibly tracked by the
-  user's own repo (rekol ships one in its template), where archiving it would relocate tracked
-  content and drop an untracked `old-memory-archive/` into their working copy. It is now left in
-  place and **said so explicitly**, not merely skipped in silence — silence would be
-  indistinguishable from the behaviour that moved it.
-  The decision keys on *where the directory is*, not which subcommand was typed, so `migrate repo`
-  pointed at a real auto-memory dir and `migrate auto` reaching the same dir agree about it. A
-  relocated `CLAUDE_CONFIG_DIR` is honoured (#165).
-- **`doctor` now classifies every `rekol` on PATH by static inspection, and probes what the hooks
-  actually recorded (#203).** A console script can be left pointing at an interpreter where the
-  package no longer resolves, so every call through it dies with
-  `ModuleNotFoundError: No module named 'rekol'`. An interactive shell resolves the working
-  wrapper first, so `command -v rekol` is green and `doctor` passed — while a **hook**, whose PATH
-  order differs, resolves the orphan and the session starts with no memory and nothing saying so.
-  **No program found on PATH is executed.** `--version` is not a safety boundary for an arbitrary
-  program named `rekol`: it can mutate state, read stdin, spawn children or hang, and bounding
-  each candidate still let a scripted `doctor` stall for minutes. (The one thing that *is*
-  executed is a path rekol itself recorded in a hook command — bounded at 5s, in its own process
-  group, killed as a group on timeout, and memoised per path.) Classification reads the shebang
-  and, for a
-  direct Python interpreter, that interpreter's `site-packages` — including following an editable
-  install's `.pth` to its target, because `dist-info` proves a package was *installed*, not that it
-  *resolves*. The real orphan was exactly that shape: `dist-info` present, `.pth` pointing at a
-  deleted worktree.
-  Only exact evidence authorises removal advice — a missing Python interpreter, an absolute-path
-  `.pth` whose target has no `rekol/__init__.py`, or a
-  `site-packages` that was read and does not resolve `rekol`. A non-Python or `env`-resolved
-  shebang is **not classified** (the shipped shim is `#!/usr/bin/env bash`, and "bash has no
-  site-packages" would have advised deleting a working shim), and a `site-packages` that cannot be
-  located or read is **cannot-tell**, never "absent" — reading cannot-tell as absent is the same
-  mistake as #218. A setuptools *finder* `.pth` and a relative-path `.pth` are both cannot-tell:
-  the first resolves through an import hook that would have to be executed, the second against a
-  `sys.path` base we are only guessing at. Both are healthy layouts that an earlier version
-  reported as orphans with removal advice.
-  Hook executability is now its own check that runs **unconditionally**. `unrunnable_hooks()` has
-  existed since #159, but `doctor` only reached it from inside the install-drift check, which
-  returns early with no manifest — so wired-but-dead hooks went unprobed on any machine without
-  one, though probing them needs nothing from the manifest (#215).
-  **Stated limit — this is detection, not prevention.** The PATH walk sees only the PATH of the
-  process running `doctor`, so an entry present solely on a hook's PATH is invisible from there; a
-  green line reports *resolvability*, not a proven hook path. The companion check verifies that the
-  recorded fallback is **runnable**, and does not establish which executable a hook resolves — a
-  hook prefers whatever `command -v rekol` finds in its own environment, and reaches the fallback
-  only when that fails. So in the originally filed failure, where the orphan comes first on the
-  hook's PATH, neither check fires. Preventing that requires preferring the recorded path, which is
-  a separate change.
-- **`uninstall.sh` now names `rekol` console scripts belonging to other interpreters (#203).**
-  It only ever considered `${BIN_DIR}/rekol`, so a script installed through a different
-  interpreter survived an uninstall completely. Reported rather than deleted, deliberately: those
-  files belong to Python environments this installer never created, often need root, and may be
-  an unrelated tool named `rekol`. Deleting another installation's files to finish our own
-  uninstall is not a trade worth making silently — naming them exactly is. It also **never
-  executes** anything it finds on PATH, including under `--dry-run`: a dry run that runs
-  strangers' binaries is not a dry run. Detection is the shebang alone, so it names the
-  definitive case (a Python interpreter that no longer exists) and refers the rest to
-  `doctor`, which holds the full classifier.
-- **`doctor` reports when `rekol --version` disagrees with the code being run (#203).**
-  `cli.py` uses `@click.version_option(package_name="rekol")`, which reads the installed
-  distribution's metadata. For an **editable** install that metadata is frozen at install time,
-  so `--version` keeps reporting whatever was current when `pip install -e` last ran while the
-  source tree moves on. Measured on a live machine: `--version` said 0.5.5 while the executing
-  code was 0.6.1 — six patch releases apart, and that stale number was repeated in coordination
-  notes for days. INFO rather than a problem, since a drifting editable install is the normal
-  state of a development checkout.
-- **Auto-resume's freeze classifier is pinned against the codes real freezes actually produce
-  (#143).** Measured on a live journal (64 entries): `rate_limit` ×30, `server_error` ×26,
-  `authentication_failed` ×5, `invalid_request` ×3. The classifier is **correct on all 64** —
-  only `rate_limit` is treated as resumable — but `authentication_failed` had no test at all
-  despite being the second most common non-resumable code, and the existing `server_error` test
-  supplies prose that real payloads never carry (`error` holds a bare code, with no `message`
-  key), so a regression depending on that prose would have slipped past it. The new test uses
-  the real payload shape and was confirmed to fail when `authentication_failed` is added to
-  `LIMIT_ERROR_TYPES`.
-  Also measured, and relevant to the feature's design: of the 30 resumable freezes **only 2
-  carry a parseable reset time**. The "reset-aware" path the issue is named for therefore fires
-  on 2 of 30 real cases, with the fixed `FALLBACK_DELAY_MINUTES` branch handling the rest —
-  recorded on the issue rather than changed here, since what to do about it is a design call.
-- **`doctor` now reports a store holding both `REKOL.md` and `MEMORY.md`.** The
-  `MEMORY.md` → `REKOL.md` rename shipped without a migration: the SessionStart hook resolves
-  `REKOL.md` and falls back to `MEMORY.md`, so **the fallback was the entire migration strategy**
-  — and it only fires when `REKOL.md` is absent. Where both exist, `MEMORY.md` is never read and
-  anything living only there is silently unreachable.
-  Found on a live machine (shipwright, 2026-10-08): both files present, contents diverged, neither
-  a superset — `MEMORY.md` held the infra/topic pointers while `REKOL.md` held the always-on
-  rules. A session read one and got a partial picture with nothing saying so. This is the fourth
-  instance of the same half-finished rename, after #177 (`skill.md`), #188 (`NON_MEMORY_FILES`)
-  and doctor's own exclusion prose.
-  The check reports the byte sizes, names which file is actually read, and gives a different
-  remedy for identical copies (remove the redundant one) than for diverged ones (diff, fold, then
-  remove). Deliberately silent when only `MEMORY.md` exists — that is the un-migrated state the
-  fallback handles correctly, and a check that fires on the healthy path gets ignored.
-
-### Changed
-- The marker is written **after** the legacy pointer is archived, not before, so a failed archive
-  leaves nothing claiming the directory is done. The previous order's stated rationale was false:
-  it claimed the reverse would let a re-run re-migrate already-archived content, but
-  `discover_files_in_dir` iterates files only and never recurses, so the archive cannot be
-  re-discovered. The order is now asserted by observing the calls — the earlier test compared
-  mtimes, which a move preserves, so marker-first passed it too.
-
-### Fixed
 - **The unquoted-form repair refused paths it should have accepted, including a spaced home
   (#221, review + product).** The upgrade recognised an unquoted legacy command only when the
   recorded path was spelled out of `[A-Za-z0-9._-]`, so an install under `/opt/rekol@2/bin` or
