@@ -54,16 +54,24 @@ class SessionIndexRender:
         """The exact text to print: the body, framed by notices when truncated."""
         if not self.is_truncated:
             return self.body
+        # A first line that alone exceeds the budget leaves nothing to show;
+        # "Lines 1-0 follow" would read as a bug rather than as that fact.
+        delivered = (
+            f"Lines 1-{self.shown_lines} of {self.total_lines} follow."
+            if self.shown_lines > 0
+            else f"None of its {self.total_lines} lines fit, because line 1 alone is too long."
+        )
         header = (
             f"[rekol] INDEX TRUNCATED: {self.index_path.name} is {self.total_bytes} bytes, "
-            f"over the {self.budget_bytes}-byte session-start budget. Lines 1-"
-            f"{self.shown_lines} of {self.total_lines} follow. "
+            f"over the {self.budget_bytes}-byte session-start budget. {delivered} "
             f"Read {self.index_path} in full before acting.\n"
         )
         body = self.body if self.body.endswith("\n") or not self.body else self.body + "\n"
         footer = (
             f"[rekol] index truncated at line {self.shown_lines} of {self.total_lines}. "
             f"Read {self.index_path} for the rest.\n"
+            if self.shown_lines > 0
+            else f"[rekol] none of the index was shown. Read {self.index_path}.\n"
         )
         return header + body + footer
 
@@ -104,8 +112,14 @@ def render_session_index(index_path: Path, budget_bytes: int) -> SessionIndexRen
     (the hook falls back to ``cat``, doctor reports it).
     """
     raw_bytes = index_path.read_bytes()
-    # A stray invalid byte must not cost the user their whole index.
-    lines = raw_bytes.decode("utf-8", errors="replace").splitlines(keepends=True)
+    # Split the BYTES, not the decoded text: ``str.splitlines`` also breaks on
+    # form feed, U+2028 and other separators an editor shows inside one line,
+    # which made "line N of M" disagree with the file and cut mid-line (QA, #275).
+    # ``errors="replace"`` so a stray invalid byte does not cost the whole index.
+    lines = [
+        raw_line.decode("utf-8", errors="replace")
+        for raw_line in raw_bytes.splitlines(keepends=True)
+    ]
 
     shown: list[str] = []
     used_bytes = 0

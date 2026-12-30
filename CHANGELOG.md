@@ -38,6 +38,8 @@ follow [Semantic Versioning](https://semver.org/).
     budget, naming its size, how many lines are delivered and the first line left out.
   - Existing installs get the new hook command on the next `./install.sh`; the installer already
     upgrades the memory-loader command in place.
+  - Only real newlines count as line breaks when the index is cut, so the "line N of M" in the
+    notice matches what an editor shows even when a line contains a form feed or U+2028.
   - If doctor reports this, shorten the index: rules that must never be missed first, one rule per
     line, detail in `when/` and `topics/` files.
 

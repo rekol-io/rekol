@@ -828,15 +828,16 @@ def _check_session_start_budget(memory_home: Path) -> list[Finding]:
         ]
 
     dropped_preview = (render.first_dropped_line or "").strip()[:100]
+    delivered_lines = f"only lines 1-{render.shown_lines}" if render.shown_lines else "no lines"
     return [
         Finding(
             label=label,
             status=Status.PROBLEM,
             detail=(
                 f"{index_path.name} is {render.total_bytes} bytes, over the "
-                f"{render.budget_bytes}-byte session-start budget: only lines 1-"
-                f"{render.shown_lines} of {render.total_lines} are delivered at session "
-                f"start. First line left out: {dropped_preview!r}"
+                f"{render.budget_bytes}-byte session-start budget: {delivered_lines} of "
+                f"{render.total_lines} are delivered at session start. "
+                f"First line left out: {dropped_preview!r}"
             ),
             remedy=(
                 f"shorten {index_path.name}: put the rules that must never be missed "

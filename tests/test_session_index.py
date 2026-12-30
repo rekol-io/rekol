@@ -75,7 +75,30 @@ def test_a_first_line_larger_than_the_budget_still_reports_truncation(tmp_path: 
     render = render_session_index(index_path, budget_bytes=100)
     assert render.is_truncated and render.shown_lines == 0
     assert render.text().startswith("[rekol] INDEX TRUNCATED")
-    assert "truncated at line 0 of 2" in render.text()
+    # "Lines 1-0 follow" read as a bug (QA, #275); say plainly that nothing fits.
+    assert "Lines 1-0" not in render.text()
+    assert "None of its 2 lines fit" in render.text()
+    assert render.text().endswith(f"[rekol] none of the index was shown. Read {index_path}.\n")
+
+
+def test_only_real_newlines_count_as_line_breaks(tmp_path: Path) -> None:
+    # str.splitlines also breaks on U+2028 and form feed, which an editor and
+    # `wc -l` show inside one line: the count doubled and the cut fell mid-line.
+    index_path = tmp_path / "REKOL.md"
+    one_line = "- rule \u2028 continued \x0c still the same line\n"
+    index_path.write_text(one_line * 40, encoding="utf-8")
+    render = render_session_index(index_path, budget_bytes=len(one_line.encode("utf-8")) * 10)
+    assert render.total_lines == 40
+    assert render.shown_lines == 10
+    assert render.body == one_line * 10
+
+
+def test_crlf_lines_are_kept_whole(tmp_path: Path) -> None:
+    index_path = tmp_path / "REKOL.md"
+    index_path.write_bytes(b"first\r\nsecond\r\nthird")
+    render = render_session_index(index_path, budget_bytes=15)
+    assert render.total_lines == 3
+    assert render.body == "first\r\nsecond\r\n"
 
 
 def test_budget_counts_bytes_not_characters(tmp_path: Path) -> None:
