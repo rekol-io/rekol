@@ -19,6 +19,7 @@ from rekol.read_first import (
     READ_FIRST_BLOCK,
     MalformedReadFirstBlockError,
     locate_read_first_block,
+    split_lines_keeping_endings,
     with_read_first_block,
 )
 from rekol.session_index import HARNESS_PREVIEW_BYTES, resolve_index_path
@@ -131,6 +132,71 @@ def test_inserted_block_lands_inside_the_preview() -> None:
     assert block.end_byte + _BOOTSTRAP_LINE_FIXED_BYTES + 200 < HARNESS_PREVIEW_BYTES
 
 
+def _original_lines_survive_in_order(original_text: str, proposed_text: str) -> bool:
+    """True when every original line is still there, byte for byte and in order."""
+    proposed_lines = iter(split_lines_keeping_endings(proposed_text))
+    return all(
+        any(candidate == original_line for candidate in proposed_lines)
+        for original_line in split_lines_keeping_endings(original_text)
+    )
+
+
+@pytest.mark.parametrize(
+    "original_text",
+    [
+        EXISTING_INDEX,
+        EXISTING_INDEX.replace("\n", "\r\n"),
+        "---\nname: my index\ntags: [a]\n---\n# My index\n\n- rule\n",
+        "---\nname: my index\n---\n\n# My index\n- rule\n",
+        "---\nname: my index\n---\n- rule with no title\n",
+        "---\n- a rule under a horizontal rule, not front matter\n",
+        "# Title\u2028 continued\n\n- rule \x0c with a form feed\n",
+        "- no title\n",
+    ],
+)
+def test_insertion_only_adds_lines(original_text: str) -> None:
+    proposed_text = with_read_first_block(original_text)
+    assert locate_read_first_block(proposed_text) is not None
+    assert _original_lines_survive_in_order(original_text, proposed_text)
+    added_bytes = len(proposed_text.encode("utf-8")) - len(original_text.encode("utf-8"))
+    line_ending_bytes = 2 if "\r\n" in original_text else 1
+    block_bytes = len(READ_FIRST_BLOCK.encode("utf-8")) + READ_FIRST_BLOCK.count("\n") * (
+        line_ending_bytes - 1
+    )
+    # The block plus at most one blank line on each side, and nothing else.
+    assert block_bytes <= added_bytes <= block_bytes + 2 * line_ending_bytes
+
+
+def test_crlf_index_stays_crlf_and_the_block_matches_it() -> None:
+    crlf_index = EXISTING_INDEX.replace("\n", "\r\n")
+    proposed_text = with_read_first_block(crlf_index)
+    assert proposed_text.count("\n") == proposed_text.count("\r\n")
+    assert OPEN_MARKER + "\r\n" in proposed_text
+
+
+def test_block_goes_below_front_matter_and_its_title() -> None:
+    front_matter_index = "---\nname: my index\n---\n# My index\n\n- rule\n"
+    proposed_lines = with_read_first_block(front_matter_index).split("\n")
+    assert proposed_lines[:4] == ["---", "name: my index", "---", "# My index"]
+    assert proposed_lines[5] == OPEN_MARKER
+
+
+def test_block_goes_directly_below_front_matter_without_a_title() -> None:
+    proposed_text = with_read_first_block("---\nname: my index\n---\n- rule\n")
+    assert proposed_text.startswith("---\nname: my index\n---\n\n" + OPEN_MARKER)
+
+
+def test_an_unclosed_fence_is_not_treated_as_front_matter() -> None:
+    proposed_text = with_read_first_block("---\n- rule\n")
+    assert proposed_text.startswith(OPEN_MARKER)
+
+
+def test_a_line_separator_inside_the_title_does_not_split_it() -> None:
+    title_line = "# Title\u2028 continued\n"
+    proposed_text = with_read_first_block(title_line + "\n- rule\n")
+    assert proposed_text.startswith(title_line + "\n" + OPEN_MARKER)
+
+
 # --- the scaffold --------------------------------------------------------------
 
 
@@ -186,6 +252,22 @@ def test_command_writes_on_yes_and_keeps_the_original_beside_it(memory_home: Pat
     assert backups[0].name.startswith("REKOL.md.bak-read-first-")
     assert not backups[0].name.endswith(".md")
     assert backups[0].read_text(encoding="utf-8") == EXISTING_INDEX
+
+
+def test_command_keeps_a_crlf_index_crlf_on_disk(memory_home: Path) -> None:
+    # read_text() translated CRLF to LF on the way in, so the write silently
+    # changed every line of the file while the diff showed only the block (QA).
+    index_path = memory_home / "REKOL.md"
+    crlf_bytes = EXISTING_INDEX.replace("\n", "\r\n").encode("utf-8")
+    index_path.write_bytes(crlf_bytes)
+
+    result = CliRunner().invoke(read_first_command, ["--yes"])
+
+    assert result.exit_code == 0, result.output
+    written_bytes = index_path.read_bytes()
+    assert written_bytes.count(b"\n") == written_bytes.count(b"\r\n")
+    for original_line in crlf_bytes.splitlines(keepends=True):
+        assert original_line in written_bytes
 
 
 def test_command_yes_flag_writes_without_a_prompt(memory_home: Path) -> None:

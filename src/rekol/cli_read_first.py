@@ -20,6 +20,7 @@ from rekol.config import load_config
 from rekol.read_first import (
     MalformedReadFirstBlockError,
     locate_read_first_block,
+    split_lines_keeping_endings,
     with_read_first_block,
 )
 from rekol.session_index import resolve_index_path
@@ -63,7 +64,10 @@ def main(yes: bool, check: bool) -> None:
         sys.exit(1)
 
     try:
-        original_text = index_path.read_text(encoding="utf-8")
+        # newline="" turns off newline translation. Without it a CRLF index reads
+        # as LF, the diff shows nothing wrong, and the write changes every line.
+        with index_path.open(encoding="utf-8", newline="") as index_file:
+            original_text = index_file.read()
         existing_block = locate_read_first_block(original_text)
     except (OSError, UnicodeDecodeError) as error:
         click.echo(f"{index_path} could not be read: {error}", err=True)
@@ -85,8 +89,8 @@ def main(yes: bool, check: bool) -> None:
 
     proposed_text = with_read_first_block(original_text)
     diff_lines = difflib.unified_diff(
-        original_text.splitlines(keepends=True),
-        proposed_text.splitlines(keepends=True),
+        split_lines_keeping_endings(original_text),
+        split_lines_keeping_endings(proposed_text),
         fromfile=f"{index_path.name} (now)",
         tofile=f"{index_path.name} (with the read-first block)",
     )

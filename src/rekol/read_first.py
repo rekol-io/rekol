@@ -77,27 +77,70 @@ def locate_read_first_block(index_text: str) -> ReadFirstBlock | None:
     )
 
 
+def split_lines_keeping_endings(text: str) -> list[str]:
+    """Split ``text`` after each line feed only, keeping the line endings.
+
+    ``str.splitlines`` also breaks on form feed, U+2028 and other separators that
+    sit inside what the user sees as one line. Joining the result always gives
+    back ``text`` exactly, CRLF endings included.
+    """
+    pieces = text.split("\n")
+    lines = [piece + "\n" for piece in pieces[:-1]]
+    if pieces[-1]:
+        lines.append(pieces[-1])
+    return lines
+
+
+def _front_matter_line_count(lines: list[str]) -> int:
+    """How many leading lines are YAML front matter, counting both fences; else 0.
+
+    Front matter must stay the first thing in the file or the tools that read it
+    (note apps, static site builders) stop recognising it. An opening fence that
+    is never closed is not front matter, just a rule line.
+    """
+    if not lines or lines[0].rstrip("\r\n") != "---":
+        return 0
+    for line_number, line in enumerate(lines[1:], start=1):
+        if line.rstrip("\r\n") in ("---", "..."):
+            return line_number + 1
+    return 0
+
+
 def with_read_first_block(index_text: str) -> str:
     """Return ``index_text`` with the read-first block added near the top.
 
-    The block goes directly under a leading ``# title`` line when there is one,
-    so the file still opens with its own heading, and at the very top otherwise.
-    Nothing already in the file is changed or reordered. A text that already has
-    the block is returned as it is, which makes the operation safe to repeat.
+    The block goes below YAML front matter and a leading ``# title`` line when
+    the file has them, and at the very top otherwise. This only ever ADDS lines:
+    every original line keeps its bytes, its line ending and its order, and the
+    block is written with the file's own line ending. (The one exception is a
+    title that is the file's last line and has no newline: it gains one, since
+    nothing can follow it otherwise.) A text that already has the block is
+    returned as it is, which makes the operation safe to repeat.
+
+    ``index_text`` must have been read without newline translation, or a CRLF
+    file would be judged, and then rewritten, as LF.
     """
     if locate_read_first_block(index_text) is not None:
         return index_text
 
-    lines = index_text.splitlines(keepends=True)
-    if lines and lines[0].startswith("# "):
-        title_line = lines[0] if lines[0].endswith("\n") else lines[0] + "\n"
-        remaining_lines = lines[1:]
-        # Reuse the blank line under the title instead of stacking a second one.
-        if remaining_lines and remaining_lines[0].strip() == "":
-            remaining_lines = remaining_lines[1:]
-        remainder = "".join(remaining_lines)
-        separator = "\n" if remainder else ""
-        return f"{title_line}\n{READ_FIRST_BLOCK}{separator}{remainder}"
+    line_ending = "\r\n" if "\r\n" in index_text else "\n"
+    block = READ_FIRST_BLOCK.replace("\n", line_ending)
+    lines = split_lines_keeping_endings(index_text)
 
-    separator = "\n" if index_text else ""
-    return f"{READ_FIRST_BLOCK}{separator}{index_text}"
+    insert_at = _front_matter_line_count(lines)
+    title_candidate = insert_at
+    if insert_at > 0:
+        # Blank lines between the front matter and the title are common.
+        while title_candidate < len(lines) and lines[title_candidate].strip() == "":
+            title_candidate += 1
+    if title_candidate < len(lines) and lines[title_candidate].startswith("# "):
+        insert_at = title_candidate + 1
+
+    lines_before = "".join(lines[:insert_at])
+    lines_after = lines[insert_at:]
+    if lines_before and not lines_before.endswith("\n"):
+        lines_before += line_ending
+    blank_before_block = line_ending if lines_before else ""
+    next_line_is_blank = bool(lines_after) and lines_after[0].strip() == ""
+    blank_after_block = line_ending if lines_after and not next_line_is_blank else ""
+    return f"{lines_before}{blank_before_block}{block}{blank_after_block}{''.join(lines_after)}"
