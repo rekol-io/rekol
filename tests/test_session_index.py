@@ -320,6 +320,41 @@ def test_loader_stays_under_the_cap_with_a_huge_confidence_footer(tmp_path: Path
     assert len(output.encode("utf-8")) <= HOOK_OUTPUT_CAP_BYTES
 
 
+def test_loader_stays_under_the_cap_when_the_home_is_written_redundantly(tmp_path: Path) -> None:
+    """Codex, #275 re-review: 420 "./" parts in REKOL_HOME printed 10,387 bytes.
+
+    The loader echoes the raw path; Path() shortens it. The budget must count
+    the string that was printed.
+    """
+    (tmp_path / "rekol.config.yaml").write_text("embedding_model: test-hashing\n")
+    always_dir = tmp_path / "always"
+    always_dir.mkdir()
+    for memory_number in range(7):
+        (always_dir / f"fact{memory_number}.md").write_text(
+            f"---\nname: fact{memory_number}\ndescription: d\ntype: always\n"
+            "suspected_at: 2026-06-01T10:00:00-07:00\n"
+            f"suspect_reason: {'evidence ' * 400}\n---\n\nbody\n",
+            encoding="utf-8",
+        )
+    (tmp_path / "REKOL.md").write_text("- rule\n" * 4000, encoding="utf-8")
+    redundant_home = str(tmp_path) + "/" + "./" * 420
+
+    environment = {"REKOL_HOME": redundant_home, "PATH": "/usr/bin:/bin"}
+    result = subprocess.run(
+        ["bash", "-c", _loader_command().replace("@REKOL@", str(_rekol_executable()))],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "INDEX TRUNCATED" in result.stdout, "fell back to cat: this test would be vacuous"
+    assert "rekol confidence" in result.stdout
+    assert redundant_home in result.stdout.splitlines()[0]
+    assert len(result.stdout.encode("utf-8")) <= HOOK_OUTPUT_CAP_BYTES
+
+
 def test_loader_falls_back_to_cat_when_rekol_cannot_run(tmp_path: Path) -> None:
     """A broken or older rekol binary must never cost the user their index."""
     index_path = _write_index(tmp_path, line_count=10)

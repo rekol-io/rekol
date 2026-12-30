@@ -129,7 +129,25 @@ def resolve_budget_bytes() -> int:
     return parsed_budget if parsed_budget > 0 else SESSION_INDEX_BUDGET_BYTES
 
 
-def effective_budget_bytes(index_path: Path, requested_budget_bytes: int) -> int:
+def echoed_index_path(index_path: Path) -> str:
+    """The index path as the loader's first line prints it, when that is knowable.
+
+    The loader echoes the shell's raw ``$IDX``, built from ``REKOL_HOME`` (else
+    ``MEMORY_HOME``) exactly as the user wrote it. ``Path`` drops redundant ``./``
+    and repeated slashes, so the echoed string can be longer than
+    ``str(index_path)``, and budgeting the shorter one let the output past the cap
+    (Codex, #275). Returns whichever of the two is longer, so the reserve is never
+    too small.
+    """
+    normalised_path = str(index_path)
+    raw_home = os.environ.get("REKOL_HOME") or os.environ.get("MEMORY_HOME") or ""
+    raw_path = f"{raw_home}/{index_path.name}" if raw_home else normalised_path
+    return max(raw_path, normalised_path, key=lambda text: len(text.encode("utf-8")))
+
+
+def effective_budget_bytes(
+    index_path: Path, requested_budget_bytes: int, echoed_path: str | None = None
+) -> int:
     """The index body's real budget: the requested one, lowered to fit the cap.
 
     The whole SessionStart output has to stay under ``HOOK_OUTPUT_CAP_BYTES``, and
@@ -139,10 +157,11 @@ def effective_budget_bytes(index_path: Path, requested_budget_bytes: int) -> int
     into the very truncation this exists to prevent.
     """
     path_bytes = len(str(index_path).encode("utf-8"))
+    echoed_path_bytes = len((echoed_path or echoed_index_path(index_path)).encode("utf-8"))
     name_bytes = len(index_path.name.encode("utf-8"))
     reserved_bytes = (
         BOOTSTRAP_LINE_FIXED_BYTES
-        + path_bytes
+        + max(echoed_path_bytes, path_bytes)
         + TRUNCATION_NOTICES_FIXED_BYTES
         + 2 * path_bytes
         + name_bytes
@@ -151,17 +170,20 @@ def effective_budget_bytes(index_path: Path, requested_budget_bytes: int) -> int
     return max(0, min(requested_budget_bytes, HOOK_OUTPUT_CAP_BYTES - reserved_bytes))
 
 
-def render_session_index(index_path: Path, budget_bytes: int) -> SessionIndexRender:
+def render_session_index(
+    index_path: Path, budget_bytes: int, echoed_path: str | None = None
+) -> SessionIndexRender:
     """Fit ``index_path`` into the budget, cutting only at a line boundary.
 
     ``budget_bytes`` is what the caller asks for; the render uses
     :func:`effective_budget_bytes`, and reports that figure, so the notice and
-    doctor name the limit that was actually applied.
+    doctor name the limit that was actually applied. ``echoed_path`` is the path
+    string the loader printed in front, when the caller has it verbatim.
 
     Raises ``OSError`` when the file cannot be read; callers decide what that means
     (the hook falls back to ``cat``, doctor reports it).
     """
-    budget_bytes = effective_budget_bytes(index_path, budget_bytes)
+    budget_bytes = effective_budget_bytes(index_path, budget_bytes, echoed_path)
     raw_bytes = index_path.read_bytes()
     # Split the BYTES, not the decoded text: ``str.splitlines`` also breaks on
     # form feed, U+2028 and other separators an editor shows inside one line,

@@ -217,8 +217,8 @@ def _always_confidence_lines() -> list[str]:
 
 
 @hook_group.command(name="emit-index")
-@click.argument("index_path", type=click.Path(path_type=Path))
-def emit_index(index_path: Path) -> None:
+@click.argument("raw_index_path", type=str)
+def emit_index(raw_index_path: str) -> None:
     """Print the always-on index, cut to the session-start budget (#274).
 
     Claude Code replaces an over-long hook output with a short preview, silently
@@ -233,7 +233,12 @@ def emit_index(index_path: Path) -> None:
     try:
         from rekol.session_index import render_session_index, resolve_budget_bytes
 
-        output_text = render_session_index(index_path, resolve_budget_bytes()).text()
+        # The argument is the same raw "$IDX" the loader just echoed. Pass it on
+        # verbatim: Path() would shorten a path with redundant parts, and the
+        # budget has to count the bytes that were really printed.
+        output_text = render_session_index(
+            Path(raw_index_path), resolve_budget_bytes(), echoed_path=raw_index_path
+        ).text()
     except Exception:  # noqa: BLE001 — the shell fallback must get a clean, empty failure
         sys.exit(1)
     sys.stdout.write(output_text)

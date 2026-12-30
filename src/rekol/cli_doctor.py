@@ -859,6 +859,7 @@ def _check_read_first_block(memory_home: Path) -> list[Finding]:
     from rekol.session_index import (
         BOOTSTRAP_LINE_FIXED_BYTES,
         HARNESS_PREVIEW_BYTES,
+        echoed_index_path,
         render_session_index,
         resolve_budget_bytes,
         resolve_index_path,
@@ -905,7 +906,9 @@ def _check_read_first_block(memory_home: Path) -> list[Finding]:
     # first line comes before the index, and so does the truncation notice when
     # the index is over budget. Leaving the notice out reported a block as inside
     # the preview when the loader put its end past it (Codex, #276).
-    bootstrap_line_bytes = BOOTSTRAP_LINE_FIXED_BYTES + len(str(index_path).encode("utf-8"))
+    bootstrap_line_bytes = BOOTSTRAP_LINE_FIXED_BYTES + len(
+        echoed_index_path(index_path).encode("utf-8")
+    )
     block_end_in_hook_output = bootstrap_line_bytes + render.bytes_before_body() + block.end_byte
     if block.end_byte > len(render.body.encode("utf-8")):
         return [
