@@ -18,6 +18,10 @@ follow [Semantic Versioning](https://semver.org/).
     Over budget, rekol cuts it at a line boundary itself and marks the cut in the line before and
     the line after, each with the path to read. If `rekol` cannot run, the hook falls back to
     printing the whole file as before.
+  - The limit covers everything the hook prints, not only the index. The confidence footer for
+    always-on memories is now held to 1,000 bytes (a long "suspect" reason is clipped), and the
+    index budget is lowered when a long memory-home path or an oversized override would otherwise
+    push the total past the cap.
   - `rekol doctor` now reports a `session-start index` finding: a problem when the index is over
     budget, naming its size, how many lines are delivered and the first line left out.
   - Existing installs get the new hook command on the next `./install.sh`; the installer already
