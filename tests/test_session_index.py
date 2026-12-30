@@ -14,9 +14,14 @@ from click.testing import CliRunner
 from rekol.cli_doctor import Status, _check_session_start_budget
 from rekol.cli_hooks import emit_index
 from rekol.session_index import (
+    BOOTSTRAP_LINE_FIXED_BYTES,
     BUDGET_ENV_VAR,
+    CONFIDENCE_FOOTER_MAX_BYTES,
     HOOK_OUTPUT_CAP_BYTES,
     SESSION_INDEX_BUDGET_BYTES,
+    TRUNCATION_NOTICES_FIXED_BYTES,
+    SessionIndexRender,
+    effective_budget_bytes,
     render_session_index,
     resolve_budget_bytes,
 )
@@ -132,8 +137,48 @@ def test_budget_override_is_honoured(monkeypatch: pytest.MonkeyPatch) -> None:
     assert resolve_budget_bytes() == 1234
 
 
-def test_default_budget_leaves_room_under_the_harness_cap() -> None:
-    assert HOOK_OUTPUT_CAP_BYTES - SESSION_INDEX_BUDGET_BYTES >= 2_000
+def test_default_budget_is_not_lowered_for_an_ordinary_path() -> None:
+    ordinary_path = Path("/Users/someone/Documents/notes/memory/REKOL.md")
+    assert (
+        effective_budget_bytes(ordinary_path, SESSION_INDEX_BUDGET_BYTES)
+        == SESSION_INDEX_BUDGET_BYTES
+    )
+
+
+def test_a_long_path_lowers_the_budget_instead_of_breaking_the_cap(tmp_path: Path) -> None:
+    deep_home = tmp_path / ("d" * 200) / ("e" * 200)
+    deep_home.mkdir(parents=True)
+    index_path = _write_index(deep_home, line_count=400)
+    render = render_session_index(index_path, SESSION_INDEX_BUDGET_BYTES)
+    assert render.budget_bytes < SESSION_INDEX_BUDGET_BYTES
+    assert render.is_truncated
+    assert _whole_hook_output_bytes(render) <= HOOK_OUTPUT_CAP_BYTES
+
+
+def test_an_override_above_the_cap_is_lowered(tmp_path: Path) -> None:
+    index_path = _write_index(tmp_path, line_count=2000)
+    render = render_session_index(index_path, budget_bytes=50_000)
+    assert render.is_truncated
+    assert _whole_hook_output_bytes(render) <= HOOK_OUTPUT_CAP_BYTES
+
+
+def test_truncation_notices_stay_inside_their_reserve(tmp_path: Path) -> None:
+    index_path = _write_index(tmp_path, line_count=99_999)
+    render = render_session_index(index_path, SESSION_INDEX_BUDGET_BYTES)
+    notice_bytes = len(render.text().encode("utf-8")) - len(render.body.encode("utf-8"))
+    path_bytes = len(str(index_path).encode("utf-8"))
+    name_bytes = len(index_path.name.encode("utf-8"))
+    assert notice_bytes - 2 * path_bytes - name_bytes <= TRUNCATION_NOTICES_FIXED_BYTES
+
+
+def _whole_hook_output_bytes(render: SessionIndexRender) -> int:
+    """The worst-case size of everything the loader prints around ``render``."""
+    return (
+        BOOTSTRAP_LINE_FIXED_BYTES
+        + len(str(render.index_path).encode("utf-8"))
+        + len(render.text().encode("utf-8"))
+        + CONFIDENCE_FOOTER_MAX_BYTES
+    )
 
 
 def test_scaffold_index_fits_the_budget_with_headroom() -> None:
@@ -242,6 +287,37 @@ def test_loader_over_budget_announces_truncation_right_after_the_bootstrap_line(
         output_lines
     )
     assert not any(line.startswith("- rule 0003") for line in output_lines)
+
+
+def test_loader_first_line_fits_its_reserve() -> None:
+    echo_line = _loader_command().split("echo ", 1)[1].split(";", 1)[0]
+    assert len(echo_line.replace("$IDX", "").encode("utf-8")) < BOOTSTRAP_LINE_FIXED_BYTES
+
+
+def test_loader_stays_under_the_cap_with_a_huge_confidence_footer(tmp_path: Path) -> None:
+    """Codex, #275: an index at the budget plus one long suspect reason was 12,090 bytes.
+
+    Runs the shipped loader command end to end, with real always-on memories, so
+    the index, both notices and the footer are all the real thing.
+    """
+    (tmp_path / "rekol.config.yaml").write_text("embedding_model: test-hashing\n")
+    always_dir = tmp_path / "always"
+    always_dir.mkdir()
+    for memory_number in range(9):
+        (always_dir / f"fact{memory_number}.md").write_text(
+            f"---\nname: fact{memory_number}\ndescription: d\ntype: always\n"
+            "suspected_at: 2026-06-01T10:00:00-07:00\n"
+            f"suspect_reason: {'evidence ' * 400}\n---\n\nbody\n",
+            encoding="utf-8",
+        )
+    index_path = tmp_path / "REKOL.md"
+    index_path.write_text("- rule\n" * 3000, encoding="utf-8")
+
+    output = _run_loader(tmp_path, str(_rekol_executable()))
+
+    assert "rekol confidence" in output, "footer missing: this test would be vacuous"
+    assert "INDEX TRUNCATED" in output
+    assert len(output.encode("utf-8")) <= HOOK_OUTPUT_CAP_BYTES
 
 
 def test_loader_falls_back_to_cat_when_rekol_cannot_run(tmp_path: Path) -> None:

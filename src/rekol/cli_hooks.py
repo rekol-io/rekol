@@ -163,6 +163,8 @@ def record_stop() -> None:
 # Cap the always-on confidence footer so it stays a glanceable nudge, not a wall
 # (a fresh store has every always-on file "never confirmed" — show a few, count the rest).
 _CONFIDENCE_FOOTER_MAX = 6
+# One entry's share of the footer: six of these plus the heading fit the byte bound.
+_CONFIDENCE_LINE_MAX_BYTES = 120
 
 
 def _parse_iso_date(value: object) -> dt.date | None:
@@ -253,16 +255,46 @@ def session_confidence() -> None:
         return
     if not lines:
         return
-    shown, extra = lines[:_CONFIDENCE_FOOTER_MAX], len(lines) - _CONFIDENCE_FOOTER_MAX
-    click.echo("")
-    click.echo(
-        "⚠ rekol confidence — these always-on facts are unverified; confirm "
-        "(`rekol confirm <file>`) or hedge before asserting them unprompted:"
+    sys.stdout.write(_confidence_footer(lines))
+
+
+def _clip_to_bytes(text: str, max_bytes: int) -> str:
+    """``text`` cut to at most ``max_bytes`` of UTF-8, ending in ``…`` when cut."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    ellipsis = "…"
+    kept = encoded[: max_bytes - len(ellipsis.encode("utf-8"))]
+    # errors="ignore" drops a multibyte character the cut landed inside.
+    return kept.decode("utf-8", errors="ignore") + ellipsis
+
+
+def _confidence_footer(lines: list[str]) -> str:
+    """The footer text, held to ``CONFIDENCE_FOOTER_MAX_BYTES`` (#274).
+
+    The footer is printed by the same hook command as the index, so its size comes
+    out of the same harness cap. The entry COUNT was already limited, but a suspect
+    reason is free text of any length, and one long reason pushed the whole output
+    past the cap and cost the index. Each entry is clipped, and entries are dropped
+    from the end if the total is still too large, so the bound holds whatever the
+    memory files contain.
+    """
+    from rekol.session_index import CONFIDENCE_FOOTER_MAX_BYTES
+
+    heading = (
+        "\n⚠ rekol confidence — these always-on facts are unverified; confirm "
+        "(`rekol confirm <file>`) or hedge before asserting them unprompted:\n"
     )
-    for line in shown:
-        click.echo(line)
-    if extra > 0:
-        click.echo(f"  …and {extra} more — run `rekol review`.")
+    shown = [
+        _clip_to_bytes(line, _CONFIDENCE_LINE_MAX_BYTES) for line in lines[:_CONFIDENCE_FOOTER_MAX]
+    ]
+    while True:
+        extra = len(lines) - len(shown)
+        more = f"  …and {extra} more — run `rekol review`.\n" if extra > 0 else ""
+        footer = heading + "".join(f"{line}\n" for line in shown) + more
+        if len(footer.encode("utf-8")) <= CONFIDENCE_FOOTER_MAX_BYTES or not shown:
+            return footer
+        shown.pop()
 
 
 @hook_group.command(name="session-coverage")

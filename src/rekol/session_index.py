@@ -21,10 +21,21 @@ from pathlib import Path
 # budget is the safe reading, because bytes >= characters in UTF-8.
 HOOK_OUTPUT_CAP_BYTES = 10_000
 
-# The index shares its hook output with the bootstrap line printed before it, the
-# truncation notices, and the session-confidence footer printed after it. Reserve
-# 2,000 bytes for those so the whole output stays under the cap.
+# The most the index body gets by default. It is a ceiling, not a promise: the
+# body shares its hook output with the parts below, and ``effective_budget_bytes``
+# lowers it when those leave less room (a long memory-home path, mostly).
 SESSION_INDEX_BUDGET_BYTES = 8_000
+
+# Everything else the same hook command prints, each with an ENFORCED bound, so
+# the sum is a real limit on the whole output and not an estimate (Codex, #275:
+# an unbounded confidence footer took an 8,000-byte index to 12,090 bytes).
+#
+# The loader's own first line, without the index path it interpolates.
+BOOTSTRAP_LINE_FIXED_BYTES = 300
+# Both truncation notices together, without the paths and file name in them.
+TRUNCATION_NOTICES_FIXED_BYTES = 300
+# The session-confidence footer; ``rekol _hook session-confidence`` clips to this.
+CONFIDENCE_FOOTER_MAX_BYTES = 1_000
 
 # What the harness shows when it cuts an output. Rules placed after this offset
 # are lost first, so doctor names it when judging a read-first block.
@@ -105,12 +116,39 @@ def resolve_budget_bytes() -> int:
     return parsed_budget if parsed_budget > 0 else SESSION_INDEX_BUDGET_BYTES
 
 
+def effective_budget_bytes(index_path: Path, requested_budget_bytes: int) -> int:
+    """The index body's real budget: the requested one, lowered to fit the cap.
+
+    The whole SessionStart output has to stay under ``HOOK_OUTPUT_CAP_BYTES``, and
+    the body is the only part free to shrink. The bootstrap line and both notices
+    carry the index path, so a long path leaves the body less room; an override
+    larger than the cap allows is lowered the same way instead of being obeyed
+    into the very truncation this exists to prevent.
+    """
+    path_bytes = len(str(index_path).encode("utf-8"))
+    name_bytes = len(index_path.name.encode("utf-8"))
+    reserved_bytes = (
+        BOOTSTRAP_LINE_FIXED_BYTES
+        + path_bytes
+        + TRUNCATION_NOTICES_FIXED_BYTES
+        + 2 * path_bytes
+        + name_bytes
+        + CONFIDENCE_FOOTER_MAX_BYTES
+    )
+    return max(0, min(requested_budget_bytes, HOOK_OUTPUT_CAP_BYTES - reserved_bytes))
+
+
 def render_session_index(index_path: Path, budget_bytes: int) -> SessionIndexRender:
-    """Fit ``index_path`` into ``budget_bytes``, cutting only at a line boundary.
+    """Fit ``index_path`` into the budget, cutting only at a line boundary.
+
+    ``budget_bytes`` is what the caller asks for; the render uses
+    :func:`effective_budget_bytes`, and reports that figure, so the notice and
+    doctor name the limit that was actually applied.
 
     Raises ``OSError`` when the file cannot be read; callers decide what that means
     (the hook falls back to ``cat``, doctor reports it).
     """
+    budget_bytes = effective_budget_bytes(index_path, budget_bytes)
     raw_bytes = index_path.read_bytes()
     # Split the BYTES, not the decoded text: ``str.splitlines`` also breaks on
     # form feed, U+2028 and other separators an editor shows inside one line,
