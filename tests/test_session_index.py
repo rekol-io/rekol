@@ -12,7 +12,7 @@ import pytest
 from click.testing import CliRunner
 
 from rekol.cli_doctor import Status, _check_session_start_budget
-from rekol.cli_hooks import session_index
+from rekol.cli_hooks import emit_index
 from rekol.session_index import (
     BUDGET_ENV_VAR,
     HOOK_OUTPUT_CAP_BYTES,
@@ -128,7 +128,7 @@ def test_hook_command_prints_the_rendered_index(
 ) -> None:
     index_path = _write_index(tmp_path, line_count=10)
     monkeypatch.setenv(BUDGET_ENV_VAR, "130")
-    result = CliRunner().invoke(session_index, [str(index_path)])
+    result = CliRunner().invoke(emit_index, [str(index_path)])
     assert result.exit_code == 0
     assert result.output == render_session_index(index_path, 130).text()
     assert result.output.startswith("[rekol] INDEX TRUNCATED")
@@ -136,7 +136,7 @@ def test_hook_command_prints_the_rendered_index(
 
 def test_hook_command_fails_empty_so_the_shell_fallback_can_cat(tmp_path: Path) -> None:
     """A partial print followed by a failure would make `|| cat` print the index twice."""
-    result = CliRunner().invoke(session_index, [str(tmp_path / "missing.md")])
+    result = CliRunner().invoke(emit_index, [str(tmp_path / "missing.md")])
     assert result.exit_code != 0
     assert result.output == ""
 
@@ -266,3 +266,13 @@ def test_doctor_reads_the_same_file_as_the_hook(
     monkeypatch.setenv(BUDGET_ENV_VAR, "130")
     (finding,) = _check_session_start_budget(tmp_path)
     assert finding.status is Status.OK and "REKOL.md" in finding.detail
+
+
+def test_loader_does_not_look_like_the_session_end_indexer() -> None:
+    """The installer counts and dedupes the SessionEnd indexer by `session-index`.
+
+    The first name for this subcommand was `_hook session-index`, and the upgrade
+    path then counted two indexers (test_install.bats, #236). Any name containing
+    that substring would put the memory loader within reach of that dedupe.
+    """
+    assert "session-index" not in _loader_command()

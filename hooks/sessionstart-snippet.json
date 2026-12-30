@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": ": rekol:backend=install.sh:v1; HOME_DIR=\"${REKOL_HOME:-$MEMORY_HOME}\"; IDX=\"$HOME_DIR/REKOL.md\"; [ -f \"$IDX\" ] || IDX=\"$HOME_DIR/MEMORY.md\"; if [ -n \"$HOME_DIR\" ] && [ -f \"$IDX\" ]; then echo \"[rekol] memory index: $IDX (details in when/ and topics/ beside it). If this output is cut off, Read that file in full now, and again after every compaction. Before saying you do not know something, run rekol search.\"; \"@REKOL@\" _hook session-index \"$IDX\" 2>/dev/null || cat \"$IDX\"; elif [ -z \"$HOME_DIR\" ]; then echo '[rekol] memory home not configured (set REKOL_HOME)'; else echo \"[rekol] no REKOL.md found in $HOME_DIR \u2014 run ./install.sh to seed it, or create REKOL.md\"; fi; \"@REKOL@\" _hook session-confidence 2>/dev/null || true"
+            "command": ": rekol:backend=install.sh:v1; HOME_DIR=\"${REKOL_HOME:-$MEMORY_HOME}\"; IDX=\"$HOME_DIR/REKOL.md\"; [ -f \"$IDX\" ] || IDX=\"$HOME_DIR/MEMORY.md\"; if [ -n \"$HOME_DIR\" ] && [ -f \"$IDX\" ]; then echo \"[rekol] memory index: $IDX (details in when/ and topics/ beside it). If this output is cut off, Read that file in full now, and again after every compaction. Before saying you do not know something, run rekol search.\"; \"@REKOL@\" _hook emit-index \"$IDX\" 2>/dev/null || cat \"$IDX\"; elif [ -z \"$HOME_DIR\" ]; then echo '[rekol] memory home not configured (set REKOL_HOME)'; else echo \"[rekol] no REKOL.md found in $HOME_DIR \u2014 run ./install.sh to seed it, or create REKOL.md\"; fi; \"@REKOL@\" _hook session-confidence 2>/dev/null || true"
           }
         ]
       },

@@ -214,16 +214,16 @@ def _always_confidence_lines() -> list[str]:
     return suspect + overdue + never
 
 
-@hook_group.command(name="session-index")
+@hook_group.command(name="emit-index")
 @click.argument("index_path", type=click.Path(path_type=Path))
-def session_index(index_path: Path) -> None:
+def emit_index(index_path: Path) -> None:
     """Print the always-on index, cut to the session-start budget (#274).
 
     Claude Code replaces an over-long hook output with a short preview, silently
     dropping the rest of the index. This emits what fits, cut at a line boundary,
     and says so in its first and last lines so the model knows to Read the file.
 
-    The SessionStart command runs this as ``... session-index "$IDX" || cat "$IDX"``.
+    The SessionStart command runs this as ``... emit-index "$IDX" || cat "$IDX"``.
     So on ANY failure it must print nothing and exit non-zero: the shell then falls
     back to the plain ``cat``. Printing part of the index and then failing would
     make the fallback print it twice.
