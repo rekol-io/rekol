@@ -54,10 +54,6 @@ from rekol.onboarding.detect import default_cloud_sync_candidates
 from rekol.sessions.store import SessionStore
 from rekol.store import CURATED_SCHEMA_VERSION, IndexModelMismatchError, IndexStore
 
-# Upper bound on the hook's own first line without the index path in it. The
-# shipped wording is under 300 bytes, and a test holds it there.
-_BOOTSTRAP_LINE_FIXED_BYTES = 300
-
 
 class Status(Enum):
     """Severity of a single doctor finding.
@@ -860,7 +856,13 @@ def _check_read_first_block(memory_home: Path) -> list[Finding]:
     without it still loads. Silent when no index exists, like the budget check.
     """
     from rekol.read_first import MalformedReadFirstBlockError, locate_read_first_block
-    from rekol.session_index import HARNESS_PREVIEW_BYTES, resolve_index_path
+    from rekol.session_index import (
+        BOOTSTRAP_LINE_FIXED_BYTES,
+        HARNESS_PREVIEW_BYTES,
+        render_session_index,
+        resolve_budget_bytes,
+        resolve_index_path,
+    )
 
     index_path = resolve_index_path(memory_home)
     if index_path is None:
@@ -870,6 +872,7 @@ def _check_read_first_block(memory_home: Path) -> list[Finding]:
     try:
         index_text = index_path.read_bytes().decode("utf-8", errors="replace")
         block = locate_read_first_block(index_text)
+        render = render_session_index(index_path, resolve_budget_bytes())
     except OSError:
         # The budget check already reports an unreadable index as a problem.
         return []
@@ -898,11 +901,25 @@ def _check_read_first_block(memory_home: Path) -> list[Finding]:
             )
         ]
 
-    # The hook prints one line of its own before the index: fixed wording plus
-    # the index path. Count it, because the preview is measured from byte 0 of
-    # the hook output, not of the file.
-    bootstrap_line_bytes = _BOOTSTRAP_LINE_FIXED_BYTES + len(str(index_path).encode("utf-8"))
-    block_end_in_hook_output = bootstrap_line_bytes + block.end_byte
+    # Measure against what the hook really prints, not against the file: its own
+    # first line comes before the index, and so does the truncation notice when
+    # the index is over budget. Leaving the notice out reported a block as inside
+    # the preview when the loader put its end past it (Codex, #276).
+    bootstrap_line_bytes = BOOTSTRAP_LINE_FIXED_BYTES + len(str(index_path).encode("utf-8"))
+    block_end_in_hook_output = bootstrap_line_bytes + render.bytes_before_body() + block.end_byte
+    if block.end_byte > len(render.body.encode("utf-8")):
+        return [
+            Finding(
+                label=label,
+                status=Status.INFO,
+                detail=(
+                    f"the read-first block in {index_path.name} is not delivered whole: it "
+                    f"ends at byte {block.end_byte} of the file, past what fits the "
+                    f"{render.budget_bytes}-byte session-start budget. Move it to the top of "
+                    "the file"
+                ),
+            )
+        ]
     if block_end_in_hook_output > HARNESS_PREVIEW_BYTES:
         return [
             Finding(

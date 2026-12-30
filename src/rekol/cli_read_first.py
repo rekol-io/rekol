@@ -36,6 +36,16 @@ def _backup_path_for(index_path: Path) -> Path:
     return index_path.with_name(f"{index_path.name}.bak-read-first-{timestamp}")
 
 
+def _read_without_newline_translation(index_path: Path) -> str:
+    """The file's text with its line endings as they are on disk.
+
+    ``newline=""`` is the point: without it a CRLF index reads as LF, the diff
+    shows nothing wrong, and the write changes every line of the user's file.
+    """
+    with index_path.open(encoding="utf-8", newline="") as index_file:
+        return index_file.read()
+
+
 @click.command(name="read-first")
 @click.option(
     "--yes",
@@ -64,10 +74,7 @@ def main(yes: bool, check: bool) -> None:
         sys.exit(1)
 
     try:
-        # newline="" turns off newline translation. Without it a CRLF index reads
-        # as LF, the diff shows nothing wrong, and the write changes every line.
-        with index_path.open(encoding="utf-8", newline="") as index_file:
-            original_text = index_file.read()
+        original_text = _read_without_newline_translation(index_path)
         existing_block = locate_read_first_block(original_text)
     except (OSError, UnicodeDecodeError) as error:
         click.echo(f"{index_path} could not be read: {error}", err=True)
@@ -100,6 +107,23 @@ def main(yes: bool, check: bool) -> None:
     if not yes and not click.confirm(f"Write this change to {index_path}?", default=False):
         click.echo("Nothing was changed.")
         sys.exit(0)
+
+    # The prompt can sit open for any length of time, and a memory home is often
+    # synced or shared with other sessions. Writing the proposal computed BEFORE
+    # the prompt would silently undo whatever was added to the file meanwhile,
+    # and no such removal was in the diff the user approved (Codex, #276).
+    try:
+        text_after_prompt = _read_without_newline_translation(index_path)
+    except (OSError, UnicodeDecodeError) as error:
+        click.echo(f"{index_path} could not be re-read: {error}. Nothing was changed.", err=True)
+        sys.exit(1)
+    if text_after_prompt != original_text:
+        click.echo(
+            f"{index_path} changed while this was waiting, so the diff above no longer "
+            "matches it. Nothing was changed. Run `rekol read-first` again.",
+            err=True,
+        )
+        sys.exit(1)
 
     backup_path = _backup_path_for(index_path)
     try:

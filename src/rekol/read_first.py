@@ -56,19 +56,22 @@ class ReadFirstBlock:
 def locate_read_first_block(index_text: str) -> ReadFirstBlock | None:
     """Find the marked block in ``index_text``; ``None`` when it has none.
 
-    Raises :class:`MalformedReadFirstBlockError` when only one of the two markers
-    is present, or the closing marker comes first.
+    Raises :class:`MalformedReadFirstBlockError` unless the markers are exactly
+    one opening followed by one closing.
     """
+    open_count = index_text.count(OPEN_MARKER)
+    close_count = index_text.count(CLOSE_MARKER)
+    if open_count == 0 and close_count == 0:
+        return None
     open_offset = index_text.find(OPEN_MARKER)
     close_offset = index_text.find(CLOSE_MARKER)
-    if open_offset == -1 and close_offset == -1:
-        return None
-    if open_offset == -1 or close_offset == -1 or close_offset < open_offset:
+    # Exactly one of each, in order. Taking the first pair and ignoring a second
+    # opening marker reported a half-written second block as healthy (Codex, #276).
+    if open_count != 1 or close_count != 1 or close_offset < open_offset:
         raise MalformedReadFirstBlockError(
-            f"expected {OPEN_MARKER} followed by {CLOSE_MARKER}, found "
-            f"{'no' if open_offset == -1 else 'an'} opening marker and "
-            f"{'no' if close_offset == -1 else 'a'} closing marker"
-            + (" before it" if close_offset != -1 and close_offset < open_offset else "")
+            f"expected one {OPEN_MARKER} followed by one {CLOSE_MARKER}, found "
+            f"{open_count} opening and {close_count} closing"
+            + (", closing first" if 0 <= close_offset < open_offset else "")
         )
     end_offset = close_offset + len(CLOSE_MARKER)
     return ReadFirstBlock(

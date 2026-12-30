@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
-from rekol.cli_doctor import (
-    _BOOTSTRAP_LINE_FIXED_BYTES,
-    Status,
-    _check_read_first_block,
-)
+from rekol.cli_doctor import Status, _check_read_first_block
 from rekol.cli_read_first import main as read_first_command
 from rekol.read_first import (
     CLOSE_MARKER,
@@ -22,7 +19,12 @@ from rekol.read_first import (
     split_lines_keeping_endings,
     with_read_first_block,
 )
-from rekol.session_index import HARNESS_PREVIEW_BYTES, resolve_index_path
+from rekol.session_index import (
+    BOOTSTRAP_LINE_FIXED_BYTES,
+    HARNESS_PREVIEW_BYTES,
+    render_session_index,
+    resolve_index_path,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCAFFOLD_INDEX = REPO_ROOT / "src" / "rekol" / "template" / "REKOL.md"
@@ -129,7 +131,7 @@ def test_inserting_twice_changes_nothing_the_second_time() -> None:
 def test_inserted_block_lands_inside_the_preview() -> None:
     block = locate_read_first_block(with_read_first_block(EXISTING_INDEX))
     assert block is not None
-    assert block.end_byte + _BOOTSTRAP_LINE_FIXED_BYTES + 200 < HARNESS_PREVIEW_BYTES
+    assert block.end_byte + BOOTSTRAP_LINE_FIXED_BYTES + 200 < HARNESS_PREVIEW_BYTES
 
 
 def _original_lines_survive_in_order(original_text: str, proposed_text: str) -> bool:
@@ -205,7 +207,7 @@ def test_scaffold_index_opens_with_the_block() -> None:
     block = locate_read_first_block(scaffold_text)
     assert block is not None
     assert scaffold_text[block.start_byte :].startswith(READ_FIRST_BLOCK)
-    assert block.end_byte + _BOOTSTRAP_LINE_FIXED_BYTES + 200 < HARNESS_PREVIEW_BYTES
+    assert block.end_byte + BOOTSTRAP_LINE_FIXED_BYTES + 200 < HARNESS_PREVIEW_BYTES
 
 
 def test_scaffold_index_states_the_ordering_rule() -> None:
@@ -268,6 +270,28 @@ def test_command_keeps_a_crlf_index_crlf_on_disk(memory_home: Path) -> None:
     assert written_bytes.count(b"\n") == written_bytes.count(b"\r\n")
     for original_line in crlf_bytes.splitlines(keepends=True):
         assert original_line in written_bytes
+
+
+def test_command_refuses_when_the_index_changed_while_the_prompt_was_open(
+    memory_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Codex, #276: saying yes wrote the proposal computed before the prompt, which
+    # removed a rule another session had added meanwhile.
+    index_path = memory_home / "REKOL.md"
+    index_path.write_text(EXISTING_INDEX, encoding="utf-8")
+    edited_meanwhile = EXISTING_INDEX + "- **A rule added by another session**\n"
+
+    def confirm_after_someone_else_edits(*_args: object, **_kwargs: object) -> bool:
+        index_path.write_text(edited_meanwhile, encoding="utf-8")
+        return True
+
+    monkeypatch.setattr("rekol.cli_read_first.click.confirm", confirm_after_someone_else_edits)
+    result = CliRunner().invoke(read_first_command, [])
+
+    assert result.exit_code == 1
+    assert "changed while this was waiting" in result.output
+    assert index_path.read_text(encoding="utf-8") == edited_meanwhile
+    assert sorted(path.name for path in memory_home.iterdir()) == ["REKOL.md"]
 
 
 def test_command_yes_flag_writes_without_a_prompt(memory_home: Path) -> None:
@@ -368,6 +392,59 @@ def test_doctor_says_so_when_the_block_sits_past_the_preview(tmp_path: Path) -> 
     assert "Move it to the top" in finding.detail
 
 
+def test_doctor_counts_the_truncation_notice_in_front_of_the_block(tmp_path: Path) -> None:
+    # Codex, #276: doctor said "ends about 1,965 bytes in" while the loader put
+    # the closing marker at byte 2,101, because the notice was left out.
+    index_path = tmp_path / "REKOL.md"
+    lead_in = "# Memory Index\n\n" + "- a rule above the block\n" * 20
+    index_path.write_text(lead_in + READ_FIRST_BLOCK + "- rule\n" * 3000, encoding="utf-8")
+    render = render_session_index(index_path, 8_000)
+    assert render.is_truncated and render.bytes_before_body() > 100
+
+    block = locate_read_first_block(index_path.read_text(encoding="utf-8"))
+    assert block is not None
+    real_end = render.text().encode("utf-8").index(CLOSE_MARKER.encode("utf-8")) + len(CLOSE_MARKER)
+    assert real_end == render.bytes_before_body() + block.end_byte
+
+    (finding,) = _check_read_first_block(tmp_path)
+    reported = re.search(r"about (\d+) bytes", finding.detail)
+    assert reported is not None, finding.detail
+    reported_end = int(reported.group(1))
+    assert reported_end >= real_end + len(str(index_path))
+
+
+def test_doctor_says_so_when_the_budget_cuts_the_block_off(tmp_path: Path) -> None:
+    (tmp_path / "REKOL.md").write_text(
+        "# Memory Index\n\n" + "- rule\n" * 3000 + READ_FIRST_BLOCK, encoding="utf-8"
+    )
+    (finding,) = _check_read_first_block(tmp_path)
+    assert finding.status is Status.INFO
+    assert "not delivered whole" in finding.detail
+
+
+@pytest.mark.parametrize(
+    "extra_marker_text",
+    [
+        f"{OPEN_MARKER}\n{READ_FIRST_BLOCK}",
+        f"{READ_FIRST_BLOCK}\n{OPEN_MARKER}\n> a second block never closed\n",
+        f"{READ_FIRST_BLOCK}\n{CLOSE_MARKER}\n",
+        f"{READ_FIRST_BLOCK}\n{READ_FIRST_BLOCK}",
+    ],
+)
+def test_a_repeated_or_unmatched_marker_is_damage_not_a_healthy_block(
+    extra_marker_text: str, memory_home: Path
+) -> None:
+    with pytest.raises(MalformedReadFirstBlockError):
+        locate_read_first_block(extra_marker_text)
+
+    index_path = memory_home / "REKOL.md"
+    index_path.write_text(extra_marker_text, encoding="utf-8")
+    assert CliRunner().invoke(read_first_command, ["--check"]).exit_code == 1
+    (finding,) = _check_read_first_block(memory_home)
+    assert finding.status is Status.INFO and "damaged" in finding.detail
+    assert index_path.read_text(encoding="utf-8") == extra_marker_text
+
+
 def test_doctor_reports_a_damaged_block_without_failing(tmp_path: Path) -> None:
     (tmp_path / "REKOL.md").write_text(f"# Index\n\n{OPEN_MARKER}\n", encoding="utf-8")
     (finding,) = _check_read_first_block(tmp_path)
@@ -407,7 +484,7 @@ def test_bootstrap_line_bound_holds_for_the_shipped_hook() -> None:
     assert len(loader_commands) == 1
     echo_line = loader_commands[0].split("echo ", 1)[1].split(";", 1)[0]
     fixed_wording = echo_line.replace("$IDX", "")
-    assert len(fixed_wording.encode("utf-8")) < _BOOTSTRAP_LINE_FIXED_BYTES
+    assert len(fixed_wording.encode("utf-8")) < BOOTSTRAP_LINE_FIXED_BYTES
 
 
 def test_command_is_registered_on_the_top_level_cli() -> None:

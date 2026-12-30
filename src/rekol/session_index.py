@@ -61,10 +61,10 @@ class SessionIndexRender:
         """True when part of the index was left out to stay within the budget."""
         return self.shown_lines < self.total_lines
 
-    def text(self) -> str:
-        """The exact text to print: the body, framed by notices when truncated."""
+    def _leading_notice(self) -> str:
+        """The line printed before the body when the index was cut; else empty."""
         if not self.is_truncated:
-            return self.body
+            return ""
         # A first line that alone exceeds the budget leaves nothing to show;
         # "Lines 1-0 follow" would read as a bug rather than as that fact.
         delivered = (
@@ -72,11 +72,24 @@ class SessionIndexRender:
             if self.shown_lines > 0
             else f"None of its {self.total_lines} lines fit, because line 1 alone is too long."
         )
-        header = (
+        return (
             f"[rekol] INDEX TRUNCATED: {self.index_path.name} is {self.total_bytes} bytes, "
             f"over the {self.budget_bytes}-byte session-start budget. {delivered} "
             f"Read {self.index_path} in full before acting.\n"
         )
+
+    def bytes_before_body(self) -> int:
+        """How many bytes of ``text()`` come before the index's own first byte.
+
+        Doctor needs it to say where in the hook output a part of the file lands:
+        a truncated index is pushed down by the notice in front of it.
+        """
+        return len(self._leading_notice().encode("utf-8"))
+
+    def text(self) -> str:
+        """The exact text to print: the body, framed by notices when truncated."""
+        if not self.is_truncated:
+            return self.body
         body = self.body if self.body.endswith("\n") or not self.body else self.body + "\n"
         footer = (
             f"[rekol] index truncated at line {self.shown_lines} of {self.total_lines}. "
@@ -84,7 +97,7 @@ class SessionIndexRender:
             if self.shown_lines > 0
             else f"[rekol] none of the index was shown. Read {self.index_path}.\n"
         )
-        return header + body + footer
+        return self._leading_notice() + body + footer
 
 
 def resolve_index_path(memory_home: Path) -> Path | None:

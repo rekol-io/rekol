@@ -14,7 +14,8 @@ follow [Semantic Versioning](https://semver.org/).
   - `rekol read-first` offers the block to an index that predates it. It prints the exact change as
     a diff and writes only when you say yes, after copying the original beside the file. Nothing
     already in the index is changed: CRLF line endings are kept, and the block goes below YAML front
-    matter and the title. Running it again does nothing. `--check` only reports.
+    matter and the title. If the file changes while the prompt is open it refuses and asks you to
+    run it again. Running it again after a write does nothing. `--check` only reports.
   - `./install.sh` never writes the block to an existing index; it names the command instead.
   - `rekol doctor` reports a `read-first block` line: whether the index has the block, and whether
     it ends within the 2,000-byte preview that survives when an output is cut. This is advice, not
