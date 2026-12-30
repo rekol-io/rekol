@@ -61,22 +61,56 @@ class SessionIndexRender:
         """True when part of the index was left out to stay within the budget."""
         return self.shown_lines < self.total_lines
 
+    def _leading_notice(self) -> str:
+        """The line printed before the body when the index was cut; else empty."""
+        if not self.is_truncated:
+            return ""
+        # A first line that alone exceeds the budget leaves nothing to show;
+        # "Lines 1-0 follow" would read as a bug rather than as that fact.
+        delivered = (
+            f"Lines 1-{self.shown_lines} of {self.total_lines} follow."
+            if self.shown_lines > 0
+            else f"None of its {self.total_lines} lines fit, because line 1 alone is too long."
+        )
+        return (
+            f"[rekol] INDEX TRUNCATED: {self.index_path.name} is {self.total_bytes} bytes, "
+            f"over the {self.budget_bytes}-byte session-start budget. {delivered} "
+            f"Read {self.index_path} in full before acting.\n"
+        )
+
+    def bytes_before_body(self) -> int:
+        """How many bytes of ``text()`` come before the index's own first byte.
+
+        Doctor needs it to say where in the hook output a part of the file lands:
+        a truncated index is pushed down by the notice in front of it.
+        """
+        return len(self._leading_notice().encode("utf-8"))
+
     def text(self) -> str:
         """The exact text to print: the body, framed by notices when truncated."""
         if not self.is_truncated:
             return self.body
-        header = (
-            f"[rekol] INDEX TRUNCATED: {self.index_path.name} is {self.total_bytes} bytes, "
-            f"over the {self.budget_bytes}-byte session-start budget. Lines 1-"
-            f"{self.shown_lines} of {self.total_lines} follow. "
-            f"Read {self.index_path} in full before acting.\n"
-        )
         body = self.body if self.body.endswith("\n") or not self.body else self.body + "\n"
         footer = (
             f"[rekol] index truncated at line {self.shown_lines} of {self.total_lines}. "
             f"Read {self.index_path} for the rest.\n"
+            if self.shown_lines > 0
+            else f"[rekol] none of the index was shown. Read {self.index_path}.\n"
         )
-        return header + body + footer
+        return self._leading_notice() + body + footer
+
+
+def resolve_index_path(memory_home: Path) -> Path | None:
+    """The index file the SessionStart hook loads from ``memory_home``, if any.
+
+    ``REKOL.md`` wins and ``MEMORY.md`` is the fallback, the same order the hook
+    uses, so every caller judges the file the model is actually given.
+    """
+    for index_name in ("REKOL.md", "MEMORY.md"):
+        candidate = memory_home / index_name
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def resolve_budget_bytes() -> int:
@@ -95,7 +129,25 @@ def resolve_budget_bytes() -> int:
     return parsed_budget if parsed_budget > 0 else SESSION_INDEX_BUDGET_BYTES
 
 
-def effective_budget_bytes(index_path: Path, requested_budget_bytes: int) -> int:
+def echoed_index_path(index_path: Path) -> str:
+    """The index path as the loader's first line prints it, when that is knowable.
+
+    The loader echoes the shell's raw ``$IDX``, built from ``REKOL_HOME`` (else
+    ``MEMORY_HOME``) exactly as the user wrote it. ``Path`` drops redundant ``./``
+    and repeated slashes, so the echoed string can be longer than
+    ``str(index_path)``, and budgeting the shorter one let the output past the cap
+    (Codex, #275). Returns whichever of the two is longer, so the reserve is never
+    too small.
+    """
+    normalised_path = str(index_path)
+    raw_home = os.environ.get("REKOL_HOME") or os.environ.get("MEMORY_HOME") or ""
+    raw_path = f"{raw_home}/{index_path.name}" if raw_home else normalised_path
+    return max(raw_path, normalised_path, key=lambda text: len(text.encode("utf-8")))
+
+
+def effective_budget_bytes(
+    index_path: Path, requested_budget_bytes: int, echoed_path: str | None = None
+) -> int:
     """The index body's real budget: the requested one, lowered to fit the cap.
 
     The whole SessionStart output has to stay under ``HOOK_OUTPUT_CAP_BYTES``, and
@@ -105,10 +157,11 @@ def effective_budget_bytes(index_path: Path, requested_budget_bytes: int) -> int
     into the very truncation this exists to prevent.
     """
     path_bytes = len(str(index_path).encode("utf-8"))
+    echoed_path_bytes = len((echoed_path or echoed_index_path(index_path)).encode("utf-8"))
     name_bytes = len(index_path.name.encode("utf-8"))
     reserved_bytes = (
         BOOTSTRAP_LINE_FIXED_BYTES
-        + path_bytes
+        + max(echoed_path_bytes, path_bytes)
         + TRUNCATION_NOTICES_FIXED_BYTES
         + 2 * path_bytes
         + name_bytes
@@ -117,20 +170,29 @@ def effective_budget_bytes(index_path: Path, requested_budget_bytes: int) -> int
     return max(0, min(requested_budget_bytes, HOOK_OUTPUT_CAP_BYTES - reserved_bytes))
 
 
-def render_session_index(index_path: Path, budget_bytes: int) -> SessionIndexRender:
+def render_session_index(
+    index_path: Path, budget_bytes: int, echoed_path: str | None = None
+) -> SessionIndexRender:
     """Fit ``index_path`` into the budget, cutting only at a line boundary.
 
     ``budget_bytes`` is what the caller asks for; the render uses
     :func:`effective_budget_bytes`, and reports that figure, so the notice and
-    doctor name the limit that was actually applied.
+    doctor name the limit that was actually applied. ``echoed_path`` is the path
+    string the loader printed in front, when the caller has it verbatim.
 
     Raises ``OSError`` when the file cannot be read; callers decide what that means
     (the hook falls back to ``cat``, doctor reports it).
     """
-    budget_bytes = effective_budget_bytes(index_path, budget_bytes)
+    budget_bytes = effective_budget_bytes(index_path, budget_bytes, echoed_path)
     raw_bytes = index_path.read_bytes()
-    # A stray invalid byte must not cost the user their whole index.
-    lines = raw_bytes.decode("utf-8", errors="replace").splitlines(keepends=True)
+    # Split the BYTES, not the decoded text: ``str.splitlines`` also breaks on
+    # form feed, U+2028 and other separators an editor shows inside one line,
+    # which made "line N of M" disagree with the file and cut mid-line (QA, #275).
+    # ``errors="replace"`` so a stray invalid byte does not cost the whole index.
+    lines = [
+        raw_line.decode("utf-8", errors="replace")
+        for raw_line in raw_bytes.splitlines(keepends=True)
+    ]
 
     shown: list[str] = []
     used_bytes = 0

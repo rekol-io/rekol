@@ -28,6 +28,7 @@ EXPECTED_COMMANDS = {
     "import",
     "init",
     "doctor",
+    "read-first",
     "coverage",
     "include",
     "task",

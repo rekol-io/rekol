@@ -42,6 +42,28 @@ the reasoning in `knowledge/`. Pick the layer by how the memory should surface.
 - **Honest about staleness:** when a fact changes, fix it (and run
   `rekol index update` after hand-edits). Stale memory is worse than none.
 
+## Ordering the index: what must never be missed goes first
+
+The always-on index (`REKOL.md`) is delivered from its first line, and anything
+that shortens it takes the end. Claude Code caps how much a session-start hook
+may print, so rekol delivers the index within an 8,000-byte budget and marks the
+cut when the file is larger. A rule on the last line of a long index is the
+first one the model stops seeing.
+
+- **Must-never-miss rules first.** The scaffold opens with a block between
+  `<!-- rekol:read-first -->` and `<!-- /rekol:read-first -->`. Put the handful
+  of rules that apply to every session there, one per line, and keep the block
+  short. An index that predates the block can get it with `rekol read-first`,
+  which shows the change and asks before writing.
+- **One rule per trigger line.** A pointer such as "before touching a repo, read
+  this file" only helps if the linked file gets read. State the rule itself in
+  the line, in one clause, and let the link carry the detail.
+- **Detail lives in the linked files.** `when/` and `topics/` files are read on
+  demand and do not count against the budget.
+
+`rekol doctor` reports the index's size against the budget, and whether the
+read-first block is present and near enough to the top.
+
 ## A note on the scaffolds
 
 Each layer in your memory home ships with a short **directive** scaffold — a note

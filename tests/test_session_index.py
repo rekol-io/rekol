@@ -80,7 +80,30 @@ def test_a_first_line_larger_than_the_budget_still_reports_truncation(tmp_path: 
     render = render_session_index(index_path, budget_bytes=100)
     assert render.is_truncated and render.shown_lines == 0
     assert render.text().startswith("[rekol] INDEX TRUNCATED")
-    assert "truncated at line 0 of 2" in render.text()
+    # "Lines 1-0 follow" read as a bug (QA, #275); say plainly that nothing fits.
+    assert "Lines 1-0" not in render.text()
+    assert "None of its 2 lines fit" in render.text()
+    assert render.text().endswith(f"[rekol] none of the index was shown. Read {index_path}.\n")
+
+
+def test_only_real_newlines_count_as_line_breaks(tmp_path: Path) -> None:
+    # str.splitlines also breaks on U+2028 and form feed, which an editor and
+    # `wc -l` show inside one line: the count doubled and the cut fell mid-line.
+    index_path = tmp_path / "REKOL.md"
+    one_line = "- rule \u2028 continued \x0c still the same line\n"
+    index_path.write_text(one_line * 40, encoding="utf-8")
+    render = render_session_index(index_path, budget_bytes=len(one_line.encode("utf-8")) * 10)
+    assert render.total_lines == 40
+    assert render.shown_lines == 10
+    assert render.body == one_line * 10
+
+
+def test_crlf_lines_are_kept_whole(tmp_path: Path) -> None:
+    index_path = tmp_path / "REKOL.md"
+    index_path.write_bytes(b"first\r\nsecond\r\nthird")
+    render = render_session_index(index_path, budget_bytes=15)
+    assert render.total_lines == 3
+    assert render.body == "first\r\nsecond\r\n"
 
 
 def test_budget_counts_bytes_not_characters(tmp_path: Path) -> None:
@@ -295,6 +318,41 @@ def test_loader_stays_under_the_cap_with_a_huge_confidence_footer(tmp_path: Path
     assert "rekol confidence" in output, "footer missing: this test would be vacuous"
     assert "INDEX TRUNCATED" in output
     assert len(output.encode("utf-8")) <= HOOK_OUTPUT_CAP_BYTES
+
+
+def test_loader_stays_under_the_cap_when_the_home_is_written_redundantly(tmp_path: Path) -> None:
+    """Codex, #275 re-review: 420 "./" parts in REKOL_HOME printed 10,387 bytes.
+
+    The loader echoes the raw path; Path() shortens it. The budget must count
+    the string that was printed.
+    """
+    (tmp_path / "rekol.config.yaml").write_text("embedding_model: test-hashing\n")
+    always_dir = tmp_path / "always"
+    always_dir.mkdir()
+    for memory_number in range(7):
+        (always_dir / f"fact{memory_number}.md").write_text(
+            f"---\nname: fact{memory_number}\ndescription: d\ntype: always\n"
+            "suspected_at: 2026-06-01T10:00:00-07:00\n"
+            f"suspect_reason: {'evidence ' * 400}\n---\n\nbody\n",
+            encoding="utf-8",
+        )
+    (tmp_path / "REKOL.md").write_text("- rule\n" * 4000, encoding="utf-8")
+    redundant_home = str(tmp_path) + "/" + "./" * 420
+
+    environment = {"REKOL_HOME": redundant_home, "PATH": "/usr/bin:/bin"}
+    result = subprocess.run(
+        ["bash", "-c", _loader_command().replace("@REKOL@", str(_rekol_executable()))],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "INDEX TRUNCATED" in result.stdout, "fell back to cat: this test would be vacuous"
+    assert "rekol confidence" in result.stdout
+    assert redundant_home in result.stdout.splitlines()[0]
+    assert len(result.stdout.encode("utf-8")) <= HOOK_OUTPUT_CAP_BYTES
 
 
 def test_loader_falls_back_to_cat_when_rekol_cannot_run(tmp_path: Path) -> None:

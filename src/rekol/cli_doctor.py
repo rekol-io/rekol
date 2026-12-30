@@ -788,12 +788,14 @@ def _check_session_start_budget(memory_home: Path) -> list[Finding]:
     an index fits. Silent when no index file exists: the seeding and coverage
     checks already report that, and a second finding would double one problem.
     """
-    from rekol.session_index import render_session_index, resolve_budget_bytes
+    from rekol.session_index import (
+        render_session_index,
+        resolve_budget_bytes,
+        resolve_index_path,
+    )
 
-    index_path = memory_home / "REKOL.md"
-    if not index_path.is_file():
-        index_path = memory_home / "MEMORY.md"
-    if not index_path.is_file():
+    index_path = resolve_index_path(memory_home)
+    if index_path is None:
         return []
 
     label = "session-start index"
@@ -822,20 +824,125 @@ def _check_session_start_budget(memory_home: Path) -> list[Finding]:
         ]
 
     dropped_preview = (render.first_dropped_line or "").strip()[:100]
+    delivered_lines = f"only lines 1-{render.shown_lines}" if render.shown_lines else "no lines"
     return [
         Finding(
             label=label,
             status=Status.PROBLEM,
             detail=(
                 f"{index_path.name} is {render.total_bytes} bytes, over the "
-                f"{render.budget_bytes}-byte session-start budget: only lines 1-"
-                f"{render.shown_lines} of {render.total_lines} are delivered at session "
-                f"start. First line left out: {dropped_preview!r}"
+                f"{render.budget_bytes}-byte session-start budget: {delivered_lines} of "
+                f"{render.total_lines} are delivered at session start. "
+                f"First line left out: {dropped_preview!r}"
             ),
             remedy=(
                 f"shorten {index_path.name}: put the rules that must never be missed "
                 "first, keep each line to one rule, and move detail into when/ and "
                 "topics/ files"
+            ),
+        )
+    ]
+
+
+def _check_read_first_block(memory_home: Path) -> list[Finding]:
+    """Say whether the index opens with a read-first block that survives a cut (#274).
+
+    When something cuts the session-start output short, the end goes first. The
+    read-first block is where the rules that must never be missed live, so it is
+    worth telling the user when the index has none, or has one that sits too far
+    down to be inside the short preview Claude Code shows of an oversized output.
+
+    Never a PROBLEM: the block is advice about the user's own file, and an index
+    without it still loads. Silent when no index exists, like the budget check.
+    """
+    from rekol.read_first import MalformedReadFirstBlockError, locate_read_first_block
+    from rekol.session_index import (
+        BOOTSTRAP_LINE_FIXED_BYTES,
+        HARNESS_PREVIEW_BYTES,
+        echoed_index_path,
+        render_session_index,
+        resolve_budget_bytes,
+        resolve_index_path,
+    )
+
+    index_path = resolve_index_path(memory_home)
+    if index_path is None:
+        return []
+
+    label = "read-first block"
+    try:
+        index_text = index_path.read_bytes().decode("utf-8", errors="replace")
+        block = locate_read_first_block(index_text)
+        render = render_session_index(index_path, resolve_budget_bytes())
+    except OSError:
+        # The budget check already reports an unreadable index as a problem.
+        return []
+    except MalformedReadFirstBlockError as error:
+        return [
+            Finding(
+                label=label,
+                status=Status.INFO,
+                detail=(
+                    f"{index_path.name} has a damaged read-first block ({error}); fix or "
+                    "remove the markers by hand"
+                ),
+            )
+        ]
+
+    if block is None:
+        return [
+            Finding(
+                label=label,
+                status=Status.INFO,
+                detail=(
+                    f"{index_path.name} has no read-first block, so nothing marks which "
+                    "rules must survive when the index is cut off. Run `rekol read-first` "
+                    "to review and add one (it shows the change and asks first)"
+                ),
+            )
+        ]
+
+    # Measure against what the hook really prints, not against the file: its own
+    # first line comes before the index, and so does the truncation notice when
+    # the index is over budget. Leaving the notice out reported a block as inside
+    # the preview when the loader put its end past it (Codex, #276).
+    bootstrap_line_bytes = BOOTSTRAP_LINE_FIXED_BYTES + len(
+        echoed_index_path(index_path).encode("utf-8")
+    )
+    block_end_in_hook_output = bootstrap_line_bytes + render.bytes_before_body() + block.end_byte
+    if block.end_byte > len(render.body.encode("utf-8")):
+        return [
+            Finding(
+                label=label,
+                status=Status.INFO,
+                detail=(
+                    f"the read-first block in {index_path.name} is not delivered whole: it "
+                    f"ends at byte {block.end_byte} of the file, past what fits the "
+                    f"{render.budget_bytes}-byte session-start budget. Move it to the top of "
+                    "the file"
+                ),
+            )
+        ]
+    if block_end_in_hook_output > HARNESS_PREVIEW_BYTES:
+        return [
+            Finding(
+                label=label,
+                status=Status.INFO,
+                detail=(
+                    f"the read-first block in {index_path.name} ends about "
+                    f"{block_end_in_hook_output} bytes into the session-start output, past "
+                    f"the {HARNESS_PREVIEW_BYTES}-byte preview kept when an output is cut. "
+                    "Move it to the top of the file and shorten it"
+                ),
+            )
+        ]
+    return [
+        Finding(
+            label=label,
+            status=Status.OK,
+            detail=(
+                f"present in {index_path.name}, ending about {block_end_in_hook_output} bytes "
+                f"into the session-start output (preview is {HARNESS_PREVIEW_BYTES})"
             ),
         )
     ]
@@ -2384,6 +2491,7 @@ def run_doctor(cfg: Config, embedder: BaseEmbedder, *, deep: bool = False) -> Do
     ]
     findings.extend(_check_index_file_migration(cfg.memory_home))
     findings.extend(_check_session_start_budget(cfg.memory_home))
+    findings.extend(_check_read_first_block(cfg.memory_home))
     findings.extend(_check_curated_index(cfg, embedder))
     findings.extend(_check_curated_coverage(cfg, embedder))
     findings.extend(_check_session_index(cfg, embedder))

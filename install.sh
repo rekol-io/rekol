@@ -776,6 +776,17 @@ if is_empty_memory_home "${RESOLVED_HOME}"; then
   log_journal "SEEDED ${RESOLVED_HOME} from template"
 else
   say "${RESOLVED_HOME} is non-empty — skipping template seeding (safe)"
+  # #274: an index written before the read-first block existed is offered the
+  # block, never given it. The index is the user's own file, so the installer
+  # only names the command; `rekol read-first` shows the diff and asks.
+  for read_first_index in "${RESOLVED_HOME}/REKOL.md" "${RESOLVED_HOME}/MEMORY.md"; do
+    if [[ -f "${read_first_index}" ]]; then
+      if ! grep -qF '<!-- rekol:read-first -->' "${read_first_index}"; then
+        say "${read_first_index} has no read-first block — run 'rekol read-first' to review and add one (it shows the change and asks before writing)"
+      fi
+      break
+    fi
+  done
 fi
 
 # =============================================================================
