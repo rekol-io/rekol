@@ -5,6 +5,8 @@ All notable changes to this project are documented here. Format follows
 follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [0.7.12] - 2027-01-01
 ### Added
 - **A read-first block at the top of the index, for the rules that must never be missed (#274).**
   When a session-start output is cut short, the end of the index is lost first. The scaffold
@@ -49,7 +51,7 @@ follow [Semantic Versioning](https://semver.org/).
   - If doctor reports this, shorten the index: rules that must never be missed first, one rule per
     line, detail in `when/` and `topics/` files.
 
-## [0.7.9] - 2026-12-30
+## [0.7.9] - 2026-12-31
 ### Added
 - **`migrate repo` now leaves a repository's own `MEMORY.md` alone.** The only justification for
   touching that file is Claude Code's autoMemory, which injects
