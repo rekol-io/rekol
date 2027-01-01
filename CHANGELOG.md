@@ -5,6 +5,12 @@ All notable changes to this project are documented here. Format follows
 follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+### Fixed
+- **`rekol doctor` no longer tells you to move a read-first block that is already inside the
+  preview (#277).** It placed the block using a rounded-up allowance for the hook's first line,
+  about 87 bytes more than the line takes, so a block ending just inside the 2,000-byte preview was
+  reported as past it. It now uses the line's real length. The session-start budget still uses
+  the allowance.
 
 ## [0.7.12] - 2027-01-01
 ### Added

@@ -15,12 +15,15 @@ from rekol.cli_doctor import Status, _check_session_start_budget
 from rekol.cli_hooks import emit_index
 from rekol.session_index import (
     BOOTSTRAP_LINE_FIXED_BYTES,
+    BOOTSTRAP_LINE_PREFIX,
+    BOOTSTRAP_LINE_SUFFIX,
     BUDGET_ENV_VAR,
     CONFIDENCE_FOOTER_MAX_BYTES,
     HOOK_OUTPUT_CAP_BYTES,
     SESSION_INDEX_BUDGET_BYTES,
     TRUNCATION_NOTICES_FIXED_BYTES,
     SessionIndexRender,
+    bootstrap_line_bytes,
     effective_budget_bytes,
     render_session_index,
     resolve_budget_bytes,
@@ -287,6 +290,18 @@ def test_loader_over_budget_announces_truncation_right_after_the_bootstrap_line(
         output_lines
     )
     assert not any(line.startswith("- rule 0003") for line in output_lines)
+
+
+def test_bootstrap_wording_is_the_line_the_loader_prints(tmp_path: Path) -> None:
+    # #277: doctor places the read-first block using this wording, so it has to
+    # be the shipped text and not a copy that drifts.
+    echo_line = _loader_command().split("echo ", 1)[1].split(";", 1)[0]
+    assert echo_line == f'"{BOOTSTRAP_LINE_PREFIX}$IDX{BOOTSTRAP_LINE_SUFFIX}"'
+
+    index_path = _write_index(tmp_path, line_count=3)
+    loader_output = _run_loader(tmp_path, str(_rekol_executable())).encode("utf-8")
+    first_line_bytes = loader_output.index(b"\n") + 1
+    assert bootstrap_line_bytes(str(index_path)) == first_line_bytes
 
 
 def test_loader_first_line_fits_its_reserve() -> None:
