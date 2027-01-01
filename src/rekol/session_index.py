@@ -32,6 +32,16 @@ SESSION_INDEX_BUDGET_BYTES = 8_000
 #
 # The loader's own first line, without the index path it interpolates.
 BOOTSTRAP_LINE_FIXED_BYTES = 300
+# That first line's real wording, around the path. The budget uses the reserve
+# above so a reworded line cannot push the output past the cap; doctor uses this
+# exact text, because a rounded-up position told users to move a block that was
+# already inside the preview (#277). A test holds it equal to the shipped loader.
+BOOTSTRAP_LINE_PREFIX = "[rekol] memory index: "
+BOOTSTRAP_LINE_SUFFIX = (
+    " (details in when/ and topics/ beside it). If this output is cut off, Read that "
+    "file in full now, and again after every compaction. Before saying you do not know "
+    "something, run rekol search."
+)
 # Both truncation notices together, without the paths and file name in them.
 TRUNCATION_NOTICES_FIXED_BYTES = 300
 # The session-confidence footer; ``rekol _hook session-confidence`` clips to this.
@@ -143,6 +153,12 @@ def echoed_index_path(index_path: Path) -> str:
     raw_home = os.environ.get("REKOL_HOME") or os.environ.get("MEMORY_HOME") or ""
     raw_path = f"{raw_home}/{index_path.name}" if raw_home else normalised_path
     return max(raw_path, normalised_path, key=lambda text: len(text.encode("utf-8")))
+
+
+def bootstrap_line_bytes(echoed_path: str) -> int:
+    """Bytes the loader's first line takes in the hook output, newline included."""
+    bootstrap_line = f"{BOOTSTRAP_LINE_PREFIX}{echoed_path}{BOOTSTRAP_LINE_SUFFIX}\n"
+    return len(bootstrap_line.encode("utf-8"))
 
 
 def effective_budget_bytes(

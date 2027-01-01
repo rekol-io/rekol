@@ -22,6 +22,7 @@ from rekol.read_first import (
 from rekol.session_index import (
     BOOTSTRAP_LINE_FIXED_BYTES,
     HARNESS_PREVIEW_BYTES,
+    bootstrap_line_bytes,
     render_session_index,
     resolve_index_path,
 )
@@ -410,7 +411,33 @@ def test_doctor_counts_the_truncation_notice_in_front_of_the_block(tmp_path: Pat
     reported = re.search(r"about (\d+) bytes", finding.detail)
     assert reported is not None, finding.detail
     reported_end = int(reported.group(1))
-    assert reported_end >= real_end + len(str(index_path))
+    assert reported_end == real_end + bootstrap_line_bytes(str(index_path))
+
+
+def test_doctor_does_not_push_a_block_that_is_inside_the_preview(tmp_path: Path) -> None:
+    # #277: the position used the 300-byte reserve for the loader's first line,
+    # about 87 bytes more than the line really takes, so a block ending just
+    # inside the preview was reported as past it.
+    index_path = tmp_path / "REKOL.md"
+    title = "# Memory Index\n\n"
+    first_line_bytes = bootstrap_line_bytes(str(index_path))
+    block_bytes = len(READ_FIRST_BLOCK.encode("utf-8"))
+    room_for_filler = HARNESS_PREVIEW_BYTES - first_line_bytes - len(title) - block_bytes
+    assert room_for_filler > 10
+    filler = "x" * (room_for_filler - 6) + "\n"
+    index_path.write_text(title + filler + READ_FIRST_BLOCK + "- rule\n", encoding="utf-8")
+
+    block = locate_read_first_block(index_path.read_text(encoding="utf-8"))
+    assert block is not None
+    real_end = first_line_bytes + block.end_byte
+    assert HARNESS_PREVIEW_BYTES - 40 < real_end <= HARNESS_PREVIEW_BYTES
+    assert BOOTSTRAP_LINE_FIXED_BYTES + len(str(index_path)) + block.end_byte > (
+        HARNESS_PREVIEW_BYTES
+    ), "control: the old reserve-based figure would have been past the preview"
+
+    (finding,) = _check_read_first_block(tmp_path)
+    assert finding.status is Status.OK, finding.detail
+    assert f"about {real_end} bytes" in finding.detail
 
 
 def test_doctor_says_so_when_the_budget_cuts_the_block_off(tmp_path: Path) -> None:
